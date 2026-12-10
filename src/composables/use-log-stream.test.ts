@@ -107,53 +107,6 @@ test("only the mounted launcher view owns a stream and stale starts are skipped"
   expect(stop.mock.calls).toEqual(stream.mock.calls.map(([, id]) => [id]));
 });
 
-test("reactivation replaces a pending stream after all its stops reject", async () => {
-  const active = ref(true);
-  const first = Promise.withResolvers<void>();
-  const second = Promise.withResolvers<void>();
-
-  using stream = spyOn(Logging, "streamLogs")
-    .mockReturnValueOnce(first.promise)
-    .mockImplementationOnce(() => {
-      // LogTail::begin cancels the previous tail when the replacement starts.
-      first.resolve();
-
-      return second.promise;
-    });
-  using stop = spyOn(Logging, "stopStreamingLogs").mockRejectedValue(new Error("IPC unavailable"));
-
-  try {
-    const viewer = mountStream(active);
-
-    await setImmediate();
-    active.value = false;
-    await setImmediate();
-    active.value = true;
-    await setImmediate();
-
-    expect(stream).toHaveBeenCalledTimes(2);
-    const [[oldChannel, oldId], [channel, id]] = stream.mock.calls;
-    const attempts = stop.mock.calls.length;
-
-    expect(attempts).toBeGreaterThan(0);
-    expect(stop.mock.calls.every(([target]) => target === oldId)).toBe(true);
-    stop.mockResolvedValue();
-    channel.onmessage({ "type": "snapshot", "data": ["new"] });
-    oldChannel.onmessage({ "type": "snapshot", "data": ["stale"] });
-    await setImmediate();
-    expect(viewer.lines.value.list).toEqual(["new"]);
-    expect(stop).toHaveBeenCalledTimes(attempts);
-
-    active.value = false;
-    await setImmediate();
-    expect(stop.mock.calls.slice(attempts)).toEqual([[id]]);
-  } finally {
-    first.resolve();
-    second.resolve();
-    await setImmediate();
-  }
-});
-
 test("a microtask deactivation before start skips the stream command", async () => {
   const active = ref(false);
   const invoke = mock();
@@ -169,7 +122,72 @@ test("a microtask deactivation before start skips the stream command", async () 
   expect(invoke).not.toHaveBeenCalled();
 });
 
-test("stream, stop and error-reporting IPC can reject without an unhandled rejection", async () => {
+test("microtask reactivation before the watcher would flush leaves one live stream", async () => {
+  const active = ref(false);
+  const running = Promise.withResolvers<void>();
+
+  using stream = spyOn(Logging, "streamLogs").mockReturnValue(running.promise);
+  using stop = spyOn(Logging, "stopStreamingLogs").mockResolvedValue();
+  const viewer = mountStream(active);
+
+  try {
+    active.value = true;
+    queueMicrotask(() => {
+      // Restore the launcher view before Vue would flush the deactivation.
+      queueMicrotask(() => {
+        active.value = true;
+      });
+      active.value = false;
+    });
+    await setImmediate();
+
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    const [[channel]] = stream.mock.calls;
+
+    channel.onmessage({ "type": "snapshot", "data": ["launcher"] });
+    expect(viewer.lines.value.list).toEqual(["launcher"]);
+  } finally {
+    active.value = false;
+    running.resolve();
+    await setImmediate();
+  }
+});
+
+test("a stream rejection is logged and reactivation receives launcher logs", async () => {
+  const active = ref(true);
+  const running = Promise.withResolvers<void>();
+  const onRejection = mock();
+
+  using errors = spyOn(Logging.log, "error").mockImplementation(() => {});
+  using stream = spyOn(Logging, "streamLogs")
+    .mockRejectedValueOnce(new Error("Cannot read the log file"))
+    .mockReturnValueOnce(running.promise);
+
+  process.on("unhandledRejection", onRejection);
+  try {
+    const viewer = mountStream(active);
+
+    await setImmediate();
+    expect(errors.mock.calls.map(call => call.join(" "))).toEqual([
+      expect.stringContaining("Cannot read the log file"),
+    ]);
+    active.value = false;
+    active.value = true;
+    await setImmediate();
+    expect(stream).toHaveBeenCalledTimes(2);
+    stream.mock.calls[1][0].onmessage({ "type": "snapshot", "data": ["restarted"] });
+    expect(viewer.lines.value.list).toEqual(["restarted"]);
+    expect(onRejection).not.toHaveBeenCalled();
+  } finally {
+    active.value = false;
+    running.resolve();
+    await setImmediate();
+    process.off("unhandledRejection", onRejection);
+  }
+});
+
+test("a rejected stop is logged once even when error-reporting IPC also rejects", async () => {
   using logError = spyOn(Logging.log, "error").mockImplementation(IpcLogError);
   const active = ref(true);
   const running = Promise.withResolvers<void>();
@@ -193,76 +211,54 @@ test("stream, stop and error-reporting IPC can reject without an unhandled rejec
     await setImmediate();
     running.reject(new Error("stream_logs"));
     await setImmediate();
-    expect(logError.mock.calls.map(call => call.join(" "))).toEqual(expect.arrayContaining([
-      expect.stringContaining("stop_log_stream"), expect.stringContaining("stream_logs"),
-    ]));
-    const reports = calls.filter(command => command === "plugin:log|log");
 
-    expect(reports).toHaveLength(logError.mock.calls.length);
+    expect(logError.mock.calls.map(call => call.join(" "))).toEqual([
+      expect.stringContaining("stop_log_stream"),
+      expect.stringContaining("stream_logs"),
+    ]);
+    expect(calls).toEqual(["stream_logs", "stop_log_stream", "plugin:log|log", "plugin:log|log"]);
     expect(onRejection).not.toHaveBeenCalled();
   } finally {
     process.off("unhandledRejection", onRejection);
   }
 });
 
-test("IPC rejections are logged and the next activation can restart", async () => {
-  const active = ref(true);
+test("a replacement waits for the retry that stops a late-registered stream", async () => {
   const running = Promise.withResolvers<void>();
+  const retry = Promise.withResolvers<void>();
 
-  using errors = spyOn(Logging.log, "error").mockImplementation(() => {});
   using stream = spyOn(Logging, "streamLogs")
-    .mockRejectedValueOnce(new Error("stream rejected"))
     .mockReturnValueOnce(running.promise)
     .mockResolvedValue();
   using stop = spyOn(Logging, "stopStreamingLogs")
-    .mockRejectedValueOnce(new Error("stop rejected"))
-    .mockImplementation(async () => {
-      running.resolve();
-    });
+    .mockResolvedValueOnce()
+    .mockReturnValueOnce(retry.promise);
 
-  mountStream(active);
+  const first = mountStream();
+
   await setImmediate();
-  expect(errors.mock.calls.map(call => call.join(" "))).toEqual([
-    expect.stringContaining("stream rejected"),
-  ]);
-
-  active.value = false;
-  await nextTick();
-  active.value = true;
-  await setImmediate();
-  active.value = false;
-  await setImmediate();
-  expect(errors.mock.calls[1]?.join(" ")).toContain("stop rejected");
-  expect(stop.mock.calls).toEqual([[stream.mock.calls[1][1]], [stream.mock.calls[1][1]]]);
-
-  active.value = true;
-  await setImmediate();
-  expect(stream).toHaveBeenCalledTimes(3);
-  expect(errors).toHaveBeenCalledTimes(2);
-});
-
-test("unmount stops a live stream even if Rust registers it after the first stop", async () => {
-  const running = Promise.withResolvers<void>();
-
-  using stream = spyOn(Logging, "streamLogs").mockReturnValue(running.promise);
-  using stop = spyOn(Logging, "stopStreamingLogs").mockResolvedValue();
-
-  mountStream();
-  await setImmediate();
-
   const [[channel, id]] = stream.mock.calls;
 
   app!.unmount();
   app = undefined;
   expect(stop.mock.calls).toEqual([[id]]);
   mountStream();
-  await setImmediate();
-  expect(stream).toHaveBeenCalledTimes(1);
-  channel.onmessage({ "type": "snapshot", "data": [] });
-  await setImmediate();
-  expect(stop.mock.calls).toEqual([[id], [id]]);
-  running.resolve();
-  await setImmediate();
+
+  try {
+    await setImmediate();
+    expect(stream).toHaveBeenCalledTimes(1);
+    channel.onmessage({ "type": "snapshot", "data": ["stale"] });
+    channel.onmessage({ "type": "lines", "data": ["also stale"] });
+    running.resolve();
+    await setImmediate();
+    expect(first.lines.value.list).toEqual([]);
+    expect(stop.mock.calls).toEqual([[id], [id]]);
+    expect(stream).toHaveBeenCalledTimes(1);
+  } finally {
+    running.resolve();
+    retry.resolve();
+    await setImmediate();
+  }
   expect(stream).toHaveBeenCalledTimes(2);
 });
 

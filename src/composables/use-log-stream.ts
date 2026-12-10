@@ -32,7 +32,7 @@ type LogStreamEventType =
 
 let activeId: number | undefined;
 let stopRunning: (() => void) | undefined;
-let readyToStart: Promise<void> = Promise.resolve();
+let finished: Promise<void> = Promise.resolve();
 
 function subscriptionId(): number {
   const [high, low] = crypto.getRandomValues(new Uint32Array(2));
@@ -59,36 +59,27 @@ export function useLogStream(active: () => boolean = () => true): {
   }
 
   async function start(id: number): Promise<void> {
+    if (id !== activeId) {
+      return;
+    }
+
     let registered = false;
-    let stopping: Promise<boolean> | undefined;
+    let stopping: Promise<void> | undefined;
 
-    async function sendStop(retryOnError = true): Promise<boolean> {
-      try {
-        await Logging.stopStreamingLogs(id);
-
-        return true;
-      } catch (error: unknown) {
+    function requestStop(): Promise<void> {
+      return Logging.stopStreamingLogs(id).catch((error: unknown) => {
         log.error(
           __PRE_BUNDLED_FILENAME__, "Stopping the log stream failed:", Errors.prettify(error),
         );
-
-        // Unmount may be the last request to stop this tail.
-        return retryOnError && stopRunning === stop && sendStop(false);
-      }
+      });
     }
 
-    function stop(registeredLate = false): void {
-      stopping = stopping
-        ? stopping.then(stopped => (stopped && !registeredLate) || sendStop())
-        : sendStop();
-      readyToStart = stopping.then(stopped => {
-        if (!stopped) {
-          // A replacement must reach LogTail::begin to cancel a tail whose stop failed.
-          release();
-        }
+    function stop(retry = false): void {
+      if (stopping && !retry) {
+        return;
+      }
 
-        return released;
-      });
+      stopping = stopping ? stopping.then(requestStop) : requestStop();
     }
 
     function receive(event: LogStreamEventType): void {
@@ -127,31 +118,14 @@ export function useLogStream(active: () => boolean = () => true): {
       }
     }
 
-    // A late snapshot can queue another stop while this activation waits.
-    let pending: Promise<void>;
-
-    do {
-      pending = readyToStart;
-      await pending;
-    } while (pending !== readyToStart);
-
-    if (id !== activeId || !active()) {
-      return;
-    }
-
-    let release!: () => void;
-    const released = new Promise<void>(resolve => {
-      release = resolve;
-    });
-
     stopRunning = stop;
     try {
       await Logging.streamLogs(new Channel(receive), id);
     } finally {
-      release();
       if (stopRunning === stop) {
         stopRunning = undefined;
       }
+      await stopping;
     }
   }
 
@@ -172,10 +146,13 @@ export function useLogStream(active: () => boolean = () => true): {
         }
       });
 
-      void start(id).catch((error: unknown) => {
-        log.error(__PRE_BUNDLED_FILENAME__, "The log stream failed:", Errors.prettify(error));
+      // Let a deactivation in the next microtask cancel this start before it reaches IPC.
+      queueMicrotask(() => {
+        finished = finished.then(() => start(id)).catch((error: unknown) => {
+          log.error(__PRE_BUNDLED_FILENAME__, "The log stream failed:", Errors.prettify(error));
+        });
       });
-    }, { "immediate": true });
+    }, { "immediate": true, "flush": "sync" });
   });
 
   return { lines };
