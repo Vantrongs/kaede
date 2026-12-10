@@ -75,6 +75,7 @@ async function mountProvider(): Promise<void> {
 export function useInstanceContextHarness(): void {
   beforeAll(initialize);
   afterEach(() => {
+    getHooks().onMinecraftKill.before.length = 0;
     getHooks().onMinecraftKill.after.length = 0;
     getHooks().onMinecraftLaunch.before.length = 0;
     getHooks().onMinecraftLaunch.after.length = 0;
@@ -82,8 +83,8 @@ export function useInstanceContextHarness(): void {
   });
 }
 
-function exit(token: string): void {
-  dispatchProcessExit({ token, "pid": 1, "code": 0, "signal": null });
+function exit(token: string, code = 0): void {
+  dispatchProcessExit({ token, "pid": 1, code, "signal": null });
 }
 
 export { asyncNoop, exit, id, listProcesses, mountProvider, nativeKill, noop, prepareAndSpawn };

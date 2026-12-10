@@ -3,11 +3,10 @@ import { expect, mock, spyOn, test } from "bun:test";
 import { LaunchStatus } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import { getHooks } from "@/extendable/hooks-registry.ts";
-import Processes from "@/lib/processes";
 import { toProcessHandle } from "@/lib/processes/core.ts";
 import { spawnProcess } from "@/lib/processes/spawn-process.ts";
 import { instanceStates } from "@/states/instance.ts";
-import { activeRun, cancelLaunch, operation } from "@/states/instance-operation.ts";
+import { activeRun, operation } from "@/states/instance-operation.ts";
 
 import {
   asyncNoop, exit, id, nativeKill, noop, prepareAndSpawn,
@@ -185,7 +184,7 @@ test.each(["exit", "kill"])("%s retains ownership until the after hook settles",
   const closing = mode === "kill" ? closeInstance(id) : undefined;
 
   await Bun.sleep(0);
-  exit(token);
+  exit(token, mode === "exit" ? 1 : 0);
   await closing;
   expect(activeRun(id)).toBeUndefined();
   expect(instanceStates[id].playTime).toBe(initial + 700);
@@ -198,6 +197,9 @@ test.each(["exit", "kill"])("%s retains ownership until the after hook settles",
   await launch;
 
   expect(operation(id).kind).toBe("idle");
+  expect(launches[id].current).toBe(
+    mode === "kill" ? LaunchStatus.General.Aborted : LaunchStatus.Errors.UnhandledError,
+  );
   expect(launches[id].launching).toBe(0);
   expect(instanceStates[id].playTime).toBe(initial + 700);
 });
@@ -223,51 +225,56 @@ test("a post-spawn wrapper error stays visible while its child is stoppable", as
   expect(activeRun(id)).toBeUndefined();
 });
 
-test.each(["spawn", "after hook", "cancel after adoption"])(
-  "Stop during %s aborts before the native exit", async timing => {
-    const { launchInstance, closeInstance, launches } = GlobalInternals.instanceContext!;
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+test.each(["veto", "kill failure"])("a live launch succeeds after Stop %s", async outcome => {
+  const { launchInstance, closeInstance, launches } = GlobalInternals.instanceContext!;
+  const after = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const decision = Promise.withResolvers<void>();
+  const kills = nativeKill.mock.calls.length;
 
-    using wrapper = spyOn(Processes, "spawnProcess").mockImplementation((request, handlers) => {
-      if (timing === "spawn") cancelLaunch(launches[id]);
+  getHooks().onMinecraftLaunch.after.push(async () => {
+    entered.resolve();
+    await after.promise;
+  });
+  getHooks().onMinecraftKill.before.push(async () => {
+    await decision.promise;
 
-      return spawnProcess(request, handlers);
-    });
-    getHooks().onMinecraftLaunch.after.push(async () => {
-      entered.resolve();
-      await release.promise;
-    });
-    const kills = nativeKill.mock.calls.length;
-    const launch = launchInstance(id);
-    let closing: Promise<void> | undefined;
+    return { "status": outcome === "veto" ? "stop" : "continue", "response": undefined };
+  });
+  if (outcome === "kill failure") nativeKill.mockImplementationOnce(() => {
+    throw new Error("kill rejected");
+  });
+  const launched = mock(noop);
+  const launch = launchInstance(id).then(launched);
 
-    if (timing !== "spawn") {
-      await entered.promise;
-      if (timing === "after hook") closing = closeInstance(id);
-      else cancelLaunch(launches[id]);
-      release.resolve();
-    }
-    await launch;
-    const run = activeRun(id)!;
+  await entered.promise;
+  const process = activeRun(id)!.process;
+  const closing = closeInstance(id);
 
-    try {
-      const results = prepareAndSpawn.mock.results;
-
-      expect(await results[results.length - 1].value).toStrictEqual({
-        "success": false, "process": undefined,
-      });
-      expect(launches[id].current).toBe(LaunchStatus.General.Aborted);
-      expect(launches[id].launching).toBe(1);
-      expect(run.kind).toBe("stopping");
-      expect(nativeKill).toHaveBeenCalledTimes(kills + 1);
-      expect(nativeKill).toHaveBeenLastCalledWith(run.process.pid);
-      expect(wrapper).toHaveBeenCalledTimes(1);
-    } finally {
-      exit(run.process.token);
+  try {
+    if (outcome === "veto") {
+      after.resolve();
+      await Bun.sleep(0);
+      expect(launched).not.toHaveBeenCalled();
+      decision.resolve();
+    } else {
+      decision.resolve();
       await closing;
+      expect(launched).not.toHaveBeenCalled();
+      after.resolve();
     }
-    expect(launches[id].launching).toBe(0);
-    expect(activeRun(id)).toBeUndefined();
-  },
-);
+    await Promise.all([launch, closing]);
+    const results = prepareAndSpawn.mock.results;
+
+    expect(await results[results.length - 1].value).toStrictEqual({ "success": true, process });
+    expect(operation(id).kind).toBe("running");
+    expect(launches[id].launching).toBe(2);
+    expect(launches[id].current).toBe(LaunchStatus.General.Success);
+    expect(nativeKill).toHaveBeenCalledTimes(kills + (outcome === "veto" ? 0 : 1));
+  } finally {
+    decision.resolve();
+    after.resolve();
+    exit(process.token);
+    await Promise.all([closing, launch]);
+  }
+});

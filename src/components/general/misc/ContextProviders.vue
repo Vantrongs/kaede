@@ -18,11 +18,10 @@ import { GeneralSettings, LaunchStatus } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Auth from "@/lib/auth";
 import Errors from "@/lib/errors";
-import Hooks from "@/lib/hooks";
 import Instances from "@/lib/instances";
 import Launcher from "@/lib/launcher";
 import {
-  claimMinecraftProcess, notifyMinecraftExit,
+  claimMinecraftProcess, notifyMinecraftExit, stopMinecraftProcess,
 } from "@/lib/launcher/scopes/minecraft-exit.ts";
 import { log } from "@/lib/logging/log.ts";
 import {
@@ -163,11 +162,7 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
   const select = (process: MinecraftProcessType, startedAt?: number): void => {
     adopt(instanceId, process, startedAt);
     if (closedAt !== undefined) return finishSelectedProcess(instanceId, process, closedAt);
-    onLaunchCancel(statuses, () => {
-      const run = activeRun(instanceId);
-
-      if (run?.kind === "running" && run.process === process) void closeInstance(instanceId);
-    });
+    onLaunchCancel(statuses, { process, "stop": () => closeRun(instanceId, process) });
   };
 
   try {
@@ -202,31 +197,26 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
       Errors.prettify(error),
     );
   } finally {
-    finishLaunch(instanceId, statuses);
+    await finishLaunch(instanceId, statuses);
   }
 };
 
 async function closeInstance(instanceId: string): Promise<void> {
-  await stopRun(instanceId, async run => {
-    if (activeRun(instanceId) !== run) return;
-    const result = await Hooks.catchAsyncResponseHooks<void>({
-      "scope": "onMinecraftKill", "toPass": run.process, "timing": "before",
-    });
+  const run = activeRun(instanceId);
 
-    if (result !== "continue" || activeRun(instanceId) !== run) return;
-    if (run.launchPending) cancelLaunch(run.statuses);
-    try {
-      await run.process.kill();
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : error;
+  if (!run) return;
+  await (run.launchPending ? cancelLaunch(run.statuses) : closeRun(instanceId, run.process));
+}
 
-      if (!run.exit || (reason !== "no managed process" &&
-        reason !== `no managed process with pid ${run.process.pid}`)) throw error;
-    }
-    if (run.exit) await run.exit.promise;
-    else finishSelectedProcess(instanceId, run.process);
-  }).catch(error => {
-    log.error(__PRE_BUNDLED_FILENAME__, `Failed to kill ${instanceId}:`, Errors.prettify(error));
+function closeRun(instanceId: string, process: MinecraftProcessType): Promise<boolean> {
+  return stopRun(instanceId, async run => {
+    const stopped = await stopMinecraftProcess(
+      process, () => activeRun(instanceId) === run && run.process === process, run.exit?.promise,
+    );
+
+    if (stopped && !run.exit) finishSelectedProcess(instanceId, process);
+
+    return stopped;
   });
 }
 

@@ -31,24 +31,31 @@ import type { ExtensionType } from "@/types/extensions/extension.type.ts";
 import type { JavaInstallationType } from "@/types/launcher/java-installation.type.ts";
 import type { SettingsRowCollectionType } from "@/types/ui/settings-row.type.ts";
 
-async function toggleExtension(index: number, extension: ExtensionType): Promise<void> {
+const pendingEnable = new Set<string>;
+
+async function toggleExtension(
+  index: number, extension: ExtensionType, confirmCommunityEnable = false,
+): Promise<void> {
   const entry = globalStates.extensions.list[index];
+  const desiredEnabled = !entry.enabled;
+
+  if (confirmCommunityEnable && pendingEnable.has(extension.id)) return;
+  if (confirmCommunityEnable && desiredEnabled) {
+    pendingEnable.add(extension.id);
+    try {
+      const { confirmEnable } = await import("@/lib/extensions/confirm-enable.ts");
+
+      if (!await confirmEnable(extension)) return;
+    } finally {
+      pendingEnable.delete(extension.id);
+    }
+  }
 
   if (globalStates.extensions.enabled) {
-    await GlobalObject.libs.Extensions.setExtensionEnabled(extension, !entry.enabled, entry);
+    await GlobalObject.libs.Extensions.setExtensionEnabled(extension, desiredEnabled, entry);
   } else {
-    entry.enabled = !entry.enabled;
+    entry.enabled = desiredEnabled;
   }
-}
-
-async function toggleCommunityExtension(index: number, extension: ExtensionType): Promise<void> {
-  if (!globalStates.extensions.list[index].enabled) {
-    const { confirmEnable } = await import("@/lib/extensions/confirm-enable.ts");
-
-    if (!await confirmEnable(extension)) return;
-  }
-
-  return toggleExtension(index, extension);
 }
 
 export const ExtensionsSettingsRows: SettingsRowCollectionType = [
@@ -225,7 +232,7 @@ export const ExtensionsSettingsRows: SettingsRowCollectionType = [
           "title"   : `${status}${metadata.name}`,
           "subtitle": metadata?.description,
           "onClick" : (): Promise<void> => (
-            toggleCommunityExtension(index, currentExtension)
+            toggleExtension(index, currentExtension, true)
           ),
           "inner": {
             "kind" : "toggle",
@@ -281,7 +288,7 @@ export const ExtensionsSettingsRows: SettingsRowCollectionType = [
             !globalStates.extensions.list[index].enabled
           ),
           "onClick": (): Promise<void> => (
-            toggleCommunityExtension(index, currentExtension)
+            toggleExtension(index, currentExtension, true)
           ),
           "inner": {
             "kind" : "toggle",

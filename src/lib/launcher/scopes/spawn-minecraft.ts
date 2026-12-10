@@ -24,7 +24,9 @@ import { log } from "@/lib/logging/log.ts";
 import Processes from "@/lib/processes";
 import { addProcessExitListener, processLifetime } from "@/lib/processes/core.ts";
 import { observeMinecraftSpawn } from "@/lib/processes/spawn-process.ts";
-import { activeRun, launchCancelled, takeLaunchObserver } from "@/states/instance-operation.ts";
+import {
+  launchCancellation, onLaunchCancel, takeLaunchObserver,
+} from "@/states/instance-operation.ts";
 import type { ProcessHandlersType } from "@/types/application/server-process.type.ts";
 import type {
   LaunchResponseType,
@@ -33,7 +35,7 @@ import type {
   MinecraftProcessType,
 } from "@/types/launcher/launch/launch-response.type.ts";
 
-import { notifyMinecraftExit } from "./minecraft-exit.ts";
+import { notifyMinecraftExit, stopMinecraftProcess } from "./minecraft-exit.ts";
 
 export async function spawnMinecraft({
   command,
@@ -65,7 +67,7 @@ export async function spawnMinecraft({
 
   const { directories, statuses, logPrefix } = necessaries;
 
-  if (launchCancelled(statuses)) {
+  if (launchCancellation(statuses)) {
     statuses.current = LaunchStatus.General.Aborted;
 
     return { "success": false, "process": undefined };
@@ -77,11 +79,15 @@ export async function spawnMinecraft({
   );
 
   let exited = false;
+  let resolveExit: (() => void) | undefined;
+  let removeCancel: (() => void) | undefined;
   let child: MinecraftProcessType | undefined;
   let process: MinecraftProcessType;
   const onExit: NonNullable<ProcessHandlersType["onExit"]> = payload => {
     if (exited) return;
     exited = true;
+    removeCancel?.();
+    resolveExit?.();
     if (child) void notifyMinecraftExit(child);
     onClose(instanceId);
     log.warn(
@@ -96,10 +102,29 @@ export async function spawnMinecraft({
     const lifetime = processLifetime(handle);
 
     observe?.(handle, startedAt ?? lifetime?.startedAt);
-    if (exited) void notifyMinecraftExit(handle);
-    else if (lifetime?.endedAt !== undefined) {
+    if (exited) {
+      void notifyMinecraftExit(handle);
+
+      return;
+    }
+    if (lifetime?.endedAt !== undefined) {
       onExit({ "pid": handle.pid, "code": null, "signal": null });
-    } else if (lifetime) addProcessExitListener(handle.token, onExit);
+
+      return;
+    }
+    if (lifetime) addProcessExitListener(handle.token, onExit);
+    if (!observe) {
+      removeCancel = onLaunchCancel(statuses, {
+        "process": handle,
+        "stop"   : () => {
+          const exit = lifetime && new Promise<void>(resolve => {
+            resolveExit = resolve;
+          });
+
+          return stopMinecraftProcess(handle, () => !exited, exit);
+        },
+      });
+    }
   }
 
   const request = {
@@ -128,6 +153,7 @@ export async function spawnMinecraft({
     process = await Processes.spawnProcess<MinecraftMetaType>(request, handlers);
     confirm(process);
   } catch (error: unknown) {
+    removeCancel?.();
     statuses.current = LaunchStatus.Errors.UnhandledError;
     log.error(logPrefix, log.templates.json.contents(
       "Failed to spawn. Payload",
@@ -140,23 +166,26 @@ export async function spawnMinecraft({
     unsubscribe();
   }
 
-  if (!exited && !launchCancelled(statuses)) {
-    await Hooks.catchAsyncVoidHooks({
-      "scope" : "onMinecraftLaunch",
-      "toPass": { ...payload, process },
-      "timing": "after",
-    });
-  }
+  try {
+    const pending = launchCancellation(statuses, child);
 
-  const run = activeRun(instanceId);
-  const stopping = run?.kind === "stopping" && run.process === child;
+    if (!(pending && await pending) && !exited) {
+      await Hooks.catchAsyncVoidHooks({
+        "scope" : "onMinecraftLaunch",
+        "toPass": { ...payload, process },
+        "timing": "after",
+      });
+    }
 
-  if (launchCancelled(statuses) || stopping) {
-    statuses.current = LaunchStatus.General.Aborted;
-    // The provider closes its selected child through the kill hooks.
-    if (!observe && !exited && !stopping) await process.kill();
+    const decision = launchCancellation(statuses, child);
 
-    return { "success": false, "process": undefined };
+    if (decision && await decision) {
+      statuses.current = LaunchStatus.General.Aborted;
+
+      return { "success": false, "process": undefined };
+    }
+  } finally {
+    removeCancel?.();
   }
   if (exited) {
     statuses.current = LaunchStatus.Errors.UnhandledError;

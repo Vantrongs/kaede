@@ -38,15 +38,15 @@ test("one operation owns each instance through installation, launch, stop and ex
   finishLaunch(id, progress);
   expect(Launches[id]).toBe(progress);
   expect(Launches[id].launching).toBe(2);
-  const veto = Promise.withResolvers<void>();
+  const veto = Promise.withResolvers<boolean>();
   const stopping = stopRun(id, () => veto.promise);
 
-  expect(stopRun(id, async () => {})).toBe(stopping);
+  expect(stopRun(id, async () => true)).toBe(stopping);
   expect(beginLaunch(id)).toBeUndefined();
-  veto.resolve();
+  veto.resolve(false);
   await stopping;
   expect(operation(id).kind).toBe("running");
-  const closed = stopRun(id, async () => {});
+  const closed = stopRun(id, async () => true);
 
   finishRun(id, "older token");
   expect(operation(id).kind).toBe("stopping");
