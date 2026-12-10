@@ -50,6 +50,7 @@ import type { ExtendedPatchUIDType } from "@/types/launcher/meta/patch-index.typ
 
 const { styles } = useConfigColors();
 const inlineError = ref("");
+let createAttempt = 0;
 
 const instanceStatuses = inject<WrappedInstanceLauncherStatusesType>(
   LaunchStatesContextKey,
@@ -108,11 +109,13 @@ function trackDownloads(instanceId: string): LauncherStatusesType {
   return instanceStatuses[instanceId];
 }
 
-async function report(detail: string, options: Parameters<typeof message>[1]): Promise<void> {
+async function report(
+  detail: string, options: Parameters<typeof message>[1], attempt: number,
+): Promise<void> {
   try {
     await message(detail, options);
   } catch (error) {
-    inlineError.value = detail;
+    if (attempt === createAttempt) inlineError.value = detail;
     log.error(__PRE_BUNDLED_FILENAME__, "Could not display dialog:", String(error));
   }
 }
@@ -133,6 +136,8 @@ async function handleCreate(): Promise<void> {
   if (creating.value) {
     return;
   }
+  const attempt = ++createAttempt;
+
   inlineError.value = "";
   creating.value = true;
   try {
@@ -159,7 +164,7 @@ async function handleCreate(): Promise<void> {
       return;
     }
     if (error === "Installation cancelled") {
-      await report(error, { "title": "Modpack installation", "kind": "info" });
+      await report(error, { "title": "Modpack installation", "kind": "info" }, attempt);
 
       return;
     }
@@ -168,7 +173,7 @@ async function handleCreate(): Promise<void> {
     const title = archive ? "Modpack installation failed" : translate("instance.creation-failed");
 
     log.error(__PRE_BUNDLED_FILENAME__, title, detail);
-    await report(detail, { title, "kind": "error" });
+    await report(detail, { title, "kind": "error" }, attempt);
   }
 }
 </script>

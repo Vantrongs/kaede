@@ -1,11 +1,13 @@
 import { useVirtualList, type UseVirtualListReturn } from "@vueuse/core";
-import { type ComputedRef, nextTick, onBeforeUpdate, onUpdated, watch } from "vue";
+import { type ComputedRef, onBeforeUpdate, onUpdated, watch } from "vue";
+
+import { usePanelRetry } from "@/composables/use-panel-retry.ts";
 
 export function useVersionViewport<T>(
   items: ComputedRef<Array<T>>, rowHeight: number,
 ): UseVirtualListReturn<T> & {
   "focusFirstVisible": () => void;
-  "retry"            : (event: MouseEvent, refetch: () => Promise<unknown>) => Promise<void>;
+  "retry"            : ReturnType<typeof usePanelRetry>;
 } {
   const viewport = useVirtualList(items, { "itemHeight": rowHeight, "overscan": 2 });
 
@@ -58,16 +60,7 @@ export function useVersionViewport<T>(
   }
   watch(viewport.list, focusFromContainer, { "flush": "post" });
 
-  async function retry(event: MouseEvent, refetch: () => Promise<unknown>): Promise<void> {
-    const element = container.value;
-
-    if (element?.ownerDocument.activeElement === event.currentTarget) {
-      element?.focus();
-    }
-    await refetch();
-    await nextTick();
-    focusFromContainer();
-  }
+  const retry = usePanelRetry(container, focusFirstVisible);
 
   return { ...viewport, retry, focusFirstVisible };
 }

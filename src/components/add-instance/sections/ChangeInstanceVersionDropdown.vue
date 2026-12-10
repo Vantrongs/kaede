@@ -133,10 +133,11 @@ let selectingPointer: number | undefined;
 
 function startSelection(version: string, event: PointerEvent): void {
   selectingPointer = event.pointerId;
-  selectVersion(version);
+  if (event.pointerType !== "touch") selectVersion(version);
 }
 
 function dragSelection(version: string, event: PointerEvent): void {
+  if (event.pointerType === "touch") return;
   if (selectingPointer === event.pointerId && event.buttons === 1) selectVersion(version);
 }
 

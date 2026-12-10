@@ -8,7 +8,7 @@ import { GlobalObject } from "@/extendable/global-object.ts";
 import Modrinth from "@/lib/modrinth";
 
 import { releases } from "./modpack-fixtures.ts";
-import { mountComponent } from "./mount-component.ts";
+import { mountComponent, pressEnter } from "./mount-component.ts";
 import { useUiState } from "./ui-state.ts";
 
 useUiState();
@@ -79,11 +79,19 @@ for (const body of [false, true]) {
     const error = { "message": "Service unavailable", "status": 503 };
     const client = new QueryClient({ "defaultOptions": { "queries": { "retry": false } } });
 
+    const fetching = Promise.withResolvers<void>();
+
     using fetch = body
       ? spyOn(Modrinth, "getProjectBody").mockRejectedValueOnce(error)
-        .mockResolvedValue("## Pack")
+        .mockReturnValueOnce(fetching.promise.then(() => "## Pack"))
+        .mockRejectedValueOnce(error)
+        .mockResolvedValueOnce("")
+        .mockRejectedValue(error)
       : spyOn(Modrinth, "fetchVersion").mockRejectedValueOnce(error)
-        .mockResolvedValue(releases);
+        .mockReturnValueOnce(fetching.promise.then(() => releases))
+        .mockRejectedValueOnce(error)
+        .mockResolvedValueOnce([])
+        .mockRejectedValue(error);
     using cleanup = new DisposableStack;
     using view = await mountComponent("add-instance/modrinth/" + component, {
       "idRoot": "pack", "projectId": "project", "projectIcon": null, "close": () => {},
@@ -105,13 +113,42 @@ for (const body of [false, true]) {
     expect(failure?.textContent).toContain(error.message);
     expect(failure?.textContent).not.toContain("\"status\"");
     expect(retry?.textContent).toBe("Retry");
-    retry!.click();
+    const panel = view.root.querySelector<HTMLElement>("#pack")!;
+    const document = view.root.ownerDocument;
+
+    retry!.focus();
+    pressEnter(view);
+    await Bun.sleep(0);
+    expect(view.root.querySelector("#pack-pending")).not.toBeNull();
+    expect(panel.contains(document.activeElement)).toBe(true);
+    fetching.resolve();
     await Bun.sleep(0);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(view.root.querySelector("#pack-error")).toBeNull();
     const result = view.root.querySelector(body ? "#pack-parsed-body" : "#pack-id-0-name");
 
     expect(result?.textContent?.trim()).toBe(body ? "Pack" : releases[0].name);
+    expect(document.activeElement?.id).toBe(body ? "pack" : "pack-id-0");
+
+    await client.invalidateQueries();
+    const refreshRetry = panel.querySelector<HTMLButtonElement>("#pack-retry")!;
+
+    expect(refreshRetry?.textContent).toBe("Retry");
+    refreshRetry.focus();
+    pressEnter(view);
+    await Bun.sleep(0);
+    expect(panel.querySelector("#pack-pending")).toBeNull();
+    expect(panel.querySelector("#pack-error")).toBeNull();
+    expect(panel.querySelector(body ? "#pack-parsed-body" : "#pack-empty")).not.toBeNull();
+    expect(panel.contains(document.activeElement)).toBe(true);
+    await client.invalidateQueries();
+    const finalRetry = panel.querySelector<HTMLButtonElement>("#pack-retry");
+
+    expect(finalRetry?.textContent).toBe("Retry");
+    finalRetry!.focus();
+    pressEnter(view);
+    await Bun.sleep(0);
+    expect(document.activeElement?.id).toBe("pack-retry");
     client.clear();
   });
 }

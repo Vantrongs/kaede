@@ -68,7 +68,7 @@ const { data, status, error, refetch } = useQuery({
 const releases = computed(() => data.value ?? []);
 const rowHeight = 40;
 const {
-  list, containerProps, wrapperProps, focusFirstVisible,
+  list, containerProps, wrapperProps, focusFirstVisible, retry,
 } = useVersionViewport(releases, rowHeight);
 
 async function handleClick(
@@ -163,8 +163,20 @@ onClickOutside(container, close, { "ignore": () => [toggleElement] });
     class="absolute right-4 top-16 z-100 max-h-120 w-80 overflow-y-auto rounded-md bg-neutral-900 text-white"
   >
     <p :id="`${idRoot}-import-error`" v-if="importError" role="alert" class="p-2">{{ importError }}</p>
-    <div :id="`${idRoot}-viewport`" v-if="data?.length" v-bind="containerProps" tabindex="-1" class="max-h-96 overflow-y-auto">
-      <div :id="`${idRoot}-rows`" v-bind="wrapperProps">
+    <div :id="`${idRoot}-viewport`" v-bind="containerProps" tabindex="-1" class="max-h-96 overflow-y-auto">
+      <div v-if="status === 'error'" :id="`${idRoot}-error`" class="p-2">
+        {{ typeof error === "string" ? error : Errors.extract(error).message }}
+        <button :id="`${idRoot}-retry`" @click="retry($event, refetch)">
+          {{ translate("general.retry") }}
+        </button>
+      </div>
+      <div v-else-if="status === 'pending'" :id="`${idRoot}-pending`" class="p-2">
+        <div :id="`${idRoot}-pending-icon`" class="i-lucide-loader-circle animate-spin"></div>
+      </div>
+      <p v-else-if="releases.length === 0" :id="`${idRoot}-empty`" tabindex="-1" class="p-2">
+        {{ translate("versions.empty") }}
+      </p>
+      <div v-else :id="`${idRoot}-rows`" v-bind="wrapperProps">
         <button
           v-for="{ data: entry } in list"
           :key="entry.id"
@@ -180,22 +192,6 @@ onClickOutside(container, close, { "ignore": () => [toggleElement] });
           <span :id="`${idRoot}-${entry.id}-loader`" class="shrink-0 text-neutral-300">{{ entry.loaders[0] }}</span>
         </button>
       </div>
-    </div>
-    <p :id="`${idRoot}-empty`" v-else-if="data" class="p-2">{{ translate("versions.empty") }}</p>
-    <div
-      v-else-if="status !== 'error'"
-      :id="`${idRoot}-pending`"
-      class="p-2"
-    >
-      <div :id="`${idRoot}-pending-icon`" class="i-lucide-loader-circle animate-spin"></div>
-    </div>
-    <div
-      v-else
-      :id="`${idRoot}-error`"
-      class="p-2"
-    >
-      {{ typeof error === "string" ? error : Errors.extract(error).message }}
-      <button :id="`${idRoot}-retry`" @click="refetch()">{{ translate("general.retry") }}</button>
     </div>
   </div>
 </template>

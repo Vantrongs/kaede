@@ -141,29 +141,46 @@ test("clean instance creation preserves the draft and library on a failed metada
     expect(globalStates.currentPage).toBe(Routes.Home);
   });
 
-test("missing version validation stays inline with an unavailable native dialog", async () => {
+test("a previous dialog failure preserves the latest inline version validation", async () => {
   declareInstanceStates();
   Router.navigate(Routes.AddInstance);
   const page = globalStates.pages["add-instance"];
 
-  page.instance = { "patchVersions": {} } as NonNullable<typeof page.instance>;
-  page.instanceVersionSearch = { "patch": Patches.FabricLoader, "input": "" };
+  page.instance = {
+    "patchVersions": { "net.minecraft": "1.20" },
+  } as NonNullable<typeof page.instance>;
+  const reporting = Promise.withResolvers<Awaited<ReturnType<typeof dialog.message>>>();
 
-  using message = spyOn(dialog, "message").mockRejectedValue(new Error("dialog unavailable"));
+  using write = spyOn(fs, "writeTextFile").mockRejectedValue(new Error("disk full"));
+  using message = spyOn(dialog, "message").mockReturnValue(reporting.promise);
   using view = await mountComponent("add-instance/sections/CreateInstance", {}, app => {
     app.provide(LaunchStatesContextKey, {});
   }, [], true);
   const button = view.root.querySelector("button")!;
 
-  for (const label of ["Vanilla Minecraft", "Fabric MC"]) {
-    button.click();
-    await Bun.sleep(0);
-    expect(view.root.querySelector("[role=alert]")?.textContent)
-      .toContain(`Select a ${label} version`);
-    expect(button.disabled).toBe(false);
-    page.instance.patchVersions[Patches.Minecraft] = "1.20";
-  }
-  expect(message).not.toHaveBeenCalled();
+  button.click();
+  await Bun.sleep(0);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(message.mock.calls[0]?.[0]).toContain("save instance metadata");
+  page.instance = { "patchVersions": {} } as NonNullable<typeof page.instance>;
+  page.instanceVersionSearch = { "patch": Patches.FabricLoader, "input": "" };
+  const validation = (): string | null | undefined => (
+    view.root.querySelector("[role=alert]")?.textContent
+  );
+
+  button.click();
+  await Bun.sleep(0);
+  expect(validation()).toContain("Select a Vanilla Minecraft version");
+  reporting.reject(new Error("dialog unavailable"));
+  await Bun.sleep(0);
+  expect(validation()).toContain("Select a Vanilla Minecraft version");
+
+  page.instance.patchVersions[Patches.Minecraft] = "1.20";
+  button.click();
+  await Bun.sleep(0);
+  expect(validation()).toContain("Select a Fabric MC version");
+  expect(button.disabled).toBe(false);
+  expect(message).toHaveBeenCalledTimes(1);
   expect(Object.keys(instanceStates)).toEqual([]);
   expect(globalStates.currentPage).toBe(Routes.AddInstance);
 });

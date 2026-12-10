@@ -72,9 +72,11 @@ for (const dropdown of [true, false]) {
         new view.browser.KeyboardEvent("keydown", { "key": "ArrowDown" }) as unknown as Event,
       );
       expect(view.root.ownerDocument.activeElement).toBe(second);
-      const pointer = (target: EventTarget, type: string, buttons: number): void => {
+      const pointer = (
+        target: EventTarget, type: string, buttons: number, pointerType = "",
+      ): void => {
         target.dispatchEvent(new view.browser.PointerEvent(type, {
-          "bubbles": true, "button": 0, buttons, "pointerId": 1,
+          "bubbles": true, "button": 0, buttons, "pointerId": 1, pointerType,
         }) as unknown as Event);
       };
       const selected = (): string | undefined => (
@@ -97,10 +99,10 @@ for (const dropdown of [true, false]) {
         expect(properties.handleDropdown).not.toHaveBeenCalled();
       }
 
-      pointer(first, "pointerdown", 1);
-      pointer(third, "pointerover", 1);
+      pointer(first, "pointerdown", 1, "mouse");
+      pointer(third, "pointerover", 1, "mouse");
       expect(selected()).toBe("version-2");
-      pointer(third, "pointerup", 0);
+      pointer(third, "pointerup", 0, "mouse");
       expect(properties.handleDropdown).toHaveBeenLastCalledWith(false, expect.objectContaining({
         "type": "pointerup",
       }));
@@ -112,6 +114,22 @@ for (const dropdown of [true, false]) {
       }) as unknown as Event);
       expect(selected()).toBe("version-1");
       expect(properties.handleDropdown).toHaveBeenCalledTimes(2);
+
+      const page = globalStates.pages["add-instance"];
+      const originalPatches = { "net.minecraft": "1.21", "net.fabricmc.fabric-loader": "0.16" };
+
+      page.instance = { ...page.instance!, "patchVersions": originalPatches };
+      pointer(first, "pointerdown", 1, "touch");
+      pointer(second, "pointerover", 1, "touch");
+      pointer(first, "pointercancel", 0, "touch");
+      expect(page.instance.patchVersions).toEqual(originalPatches);
+      expect(properties.handleDropdown).toHaveBeenCalledTimes(2);
+
+      pointer(third, "pointerdown", 1, "touch");
+      expect(page.instance.patchVersions).toEqual(originalPatches);
+      pointer(third, "pointerup", 0, "touch");
+      expect(page.instance.patchVersions).toEqual({ "net.minecraft": "version-2" });
+      expect(properties.handleDropdown).toHaveBeenCalledTimes(3);
     }
     for (const [index, row] of rows().entries()) {
       if (dropdown) {

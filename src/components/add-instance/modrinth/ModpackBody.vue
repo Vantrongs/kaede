@@ -20,8 +20,10 @@
 import { useQuery } from "@tanstack/vue-query";
 import type { DOMPurify } from "dompurify";
 import type { marked as Marked } from "marked";
+import { useTemplateRef } from "vue";
 
 import { useConfigColors } from "@/composables/use-config-colors.ts";
+import { usePanelRetry } from "@/composables/use-panel-retry.ts";
 import { ModrinthAPI } from "@/constants/modrinth.ts";
 import { GlobalObject } from "@/extendable/global-object.ts";
 import Errors from "@/lib/errors";
@@ -34,6 +36,8 @@ const { idRoot, projectId } = defineProps<{
 }>();
 
 const { styles } = useConfigColors();
+const container = useTemplateRef<HTMLElement>("container");
+const retry = usePanelRetry(container, panel => panel.querySelector("button")?.focus());
 
 const hook = (node: Element): void => {
   if (node.tagName === "A") {
@@ -101,17 +105,19 @@ const { data, status, error, refetch } = useQuery({
 <template>
   <div
     :id="idRoot"
+    ref="container"
+    tabindex="-1"
     class="rounded-md text-sm bg-[theme(colors.neutral.100/.05)]"
     :style="styles.widgetSecondary"
   >
     <div
-      v-if="data"
+      v-if="status === 'success'"
       :id="`${idRoot}-parsed-body`"
       class="__marked-parsed-body"
       v-html="data"
     />
     <div
-      v-else-if="status !== 'error'"
+      v-else-if="status === 'pending'"
       class="p-4"
       :id="`${idRoot}-pending`"
     >
@@ -123,7 +129,9 @@ const { data, status, error, refetch } = useQuery({
       :id="`${idRoot}-error`"
     >
       {{ typeof error === "string" ? error : Errors.extract(error).message }}
-      <button :id="`${idRoot}-retry`" @click="refetch()">{{ translate("general.retry") }}</button>
+      <button :id="`${idRoot}-retry`" @click="retry($event, refetch)">
+        {{ translate("general.retry") }}
+      </button>
     </div>
   </div>
 </template>
