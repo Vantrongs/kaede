@@ -63,13 +63,12 @@ export type SignInResultType = {
 // 'Auth#ensureFreshAccount'
 export type EnsureFreshResultType = {
   "account": AccountType;
-
-  /*
-   * 'fresh'     - the stored Minecraft token is still valid
-   * 'refreshed' - a new Minecraft token was obtained'
-   * 'failed'    - the stored Minecraft token is stale but fetch failed (allows offline play only)
-   */
-  "status": "fresh" | "refreshed" | "failed";
+  "status" : "fresh" | "failed";
+} | {
+  "account"  : AccountType;
+  "status"   : "refreshed";
+  // Absent if the account was removed during the refresh.
+  "accounts"?: Array<AccountType>;
 };
 
 // Used for building a Minecraft launch command

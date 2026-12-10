@@ -4,6 +4,15 @@ import type { Entry } from "./storage.ts";
 
 export class NetworkError extends Error {}
 
+export function abortReason(signal: AbortSignal): unknown {
+  // Older WebViews expose the aborted flag without a reason.
+  return "reason" in signal ? signal.reason : new DOMException("Request aborted", "AbortError");
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
 type Reply = {
   "requestTime" : number;
   "responseTime": number;
@@ -11,21 +20,79 @@ type Reply = {
   "bytes"?      : Uint8Array<ArrayBuffer>;
 };
 
-export async function requestDocument(url: string, headers?: Headers): Promise<Reply> {
+async function readBody(response: Response, signal?: AbortSignal):
+Promise<Uint8Array<ArrayBuffer>> {
+  if (!signal || !response.body) {
+    throwIfAborted(signal);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+
+    throwIfAborted(signal);
+
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const abort = (): void => {
+    void reader.cancel(abortReason(signal)).catch(() => {});
+  };
+  const chunks: Array<Uint8Array> = [];
+  let length = 0;
+
+  signal.addEventListener("abort", abort, { "once": true });
+  try {
+    if (signal.aborted) {
+      abort();
+      throw abortReason(signal);
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+
+      throwIfAborted(signal);
+      if (done) break;
+      if (value.byteLength) {
+        chunks.push(value);
+        length += value.byteLength;
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", abort);
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return bytes;
+}
+
+export async function requestDocument(url: string, headers?: Headers, signal?: AbortSignal):
+Promise<Reply> {
+  throwIfAborted(signal);
   const requestTime = Date.now();
   let response: Response;
 
   try {
-    response = await fetch(url, headers ? { headers } : undefined);
+    response = await fetch(url, { headers, signal });
+    if (signal?.aborted) {
+      void response.body?.cancel().catch(() => {});
+      throw abortReason(signal);
+    }
     const responseTime = Date.now();
 
     if (response.status === 304) return { response, requestTime, responseTime };
     if (response.ok) {
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = await readBody(response, signal);
 
       return { response, bytes, requestTime, responseTime };
     }
   } catch (error) {
+    throwIfAborted(signal);
+    if (error && typeof error === "object" && "name" in error && error.name === "AbortError") {
+      throw error;
+    }
     throw new NetworkError(String(error), { "cause": error });
   }
   await response.body?.cancel();

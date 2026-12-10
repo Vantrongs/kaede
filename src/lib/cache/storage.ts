@@ -77,7 +77,8 @@ export async function publish(
   }
 }
 
-type Entries = Map<string, Entry>;
+type IndexedEntry = Entry & { "diskPath"?: string };
+type Entries = Map<string, IndexedEntry>;
 
 function validHeader(value: unknown): boolean {
   if (value === undefined) return true;
@@ -111,9 +112,19 @@ async function readIndex(root: string): Promise<Entries> {
 
     if (index?.version === 1 && index.entries && typeof index.entries === "object"
       && !Array.isArray(index.entries)) {
-      const entries = Object.entries<Entry>(index.entries);
+      const entries: Entries = new Map;
 
-      return new Map(entries.filter(([path, entry]) => validPath(path) && validEntry(entry)));
+      for (const [path, entry] of Object.entries<IndexedEntry>(index.entries)) {
+        if (!validPath(path) || !validEntry(entry)) continue;
+        const key = path.toLowerCase();
+        const diskPath = entry.diskPath ?? path;
+
+        if (diskPath !== path && (!validPath(diskPath) || diskPath.toLowerCase() !== key)) continue;
+        if (diskPath !== key) entry.diskPath = diskPath;
+        entries.set(key, entry);
+      }
+
+      return entries;
     }
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
@@ -135,21 +146,22 @@ export class CacheIndex {
     });
   }
 
-  async get(path: string): Promise<Entry | undefined> {
+  async get(path: string): Promise<IndexedEntry | undefined> {
     const entries = await this.load();
 
-    return entries.get(path);
+    return entries.get(path.toLowerCase());
   }
 
   update(path: string, entry?: Entry): Promise<void> {
     const write = this.writer.then(async () => {
       const entries = await this.load();
+      const key = path.toLowerCase();
 
-      if (!entry && !entries.has(path)) return;
+      if (!entry && !entries.has(key)) return;
       const next = new Map(entries);
 
-      if (entry) next.set(path, entry);
-      else next.delete(path);
+      if (entry) next.set(key, path === key ? entry : { ...entry, "diskPath": path });
+      else next.delete(key);
       const json = JSON.stringify({ "version": 1, "entries": Object.fromEntries(next) });
 
       await publish(this.root, "index.json", (new TextEncoder).encode(json));

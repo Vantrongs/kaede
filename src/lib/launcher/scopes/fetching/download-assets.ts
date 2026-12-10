@@ -79,6 +79,7 @@ export async function downloadAssets({
   }
   const path = FileManager.join(directories.assetIndexes, metaFilename);
   const index = await readLaunchMetadata("AssetIndex", necessaries, {
+    signal,
     "relativePath": "asset-indexes/" + metaFilename,
     "url"         : assetIndex.url,
     "expectedHash": { "kind": "sha1", "sum": assetIndex.sha1 },
@@ -87,7 +88,7 @@ export async function downloadAssets({
     "validate"    : validAssets,
   });
 
-  if (!("data" in index)) return false;
+  if (signal?.aborted || !("data" in index)) return false;
   try {
     const missing = await FileManager.verifyPaths({
       "paths": [{ path, "hash": assetIndex.sha1 }], "algorithm": "sha1",

@@ -22,6 +22,7 @@ import {
 } from "@/lib/auth/scopes/complete-authentication-chain.ts";
 import { decodeJwtPayload } from "@/lib/auth/scopes/decode-jwt-payload.ts";
 import { requestMicrosoftTokens } from "@/lib/auth/scopes/request-microsoft-tokens.ts";
+import Configs from "@/lib/configs";
 import Errors from "@/lib/errors";
 import { log } from "@/lib/logging/log.ts";
 import type {
@@ -29,6 +30,8 @@ import type {
   MicrosoftTokensType,
 } from "@/types/auth/microsoft-auth.type.ts";
 import type { AccountType } from "@/types/configs/account.type.ts";
+
+const pendingRefreshes = (new Map<string, Promise<EnsureFreshResultType>>);
 
 export async function ensureFreshAccount(
   account: AccountType,
@@ -53,30 +56,56 @@ export async function ensureFreshAccount(
       `The Minecraft token of '${account.profile.name}' is still fresh`,
     );
 
-    return {
-      account,
-      "status": "fresh",
-    };
+    return { account, "status": "fresh" };
   }
 
+  const uuid = account.profile.uuid;
+  const pending = pendingRefreshes.get(uuid);
+
+  if (pending) {
+    return pending;
+  }
+
+  const refresh = refreshAccount(account, account.msa)
+    .finally(() => pendingRefreshes.delete(uuid));
+
+  pendingRefreshes.set(uuid, refresh);
+
+  return refresh;
+}
+
+async function refreshAccount(
+  account: AccountType,
+  credentials: NonNullable<AccountType["msa"]>,
+): Promise<EnsureFreshResultType> {
   log.warn(
     __PRE_BUNDLED_FILENAME__,
     `The Minecraft token of '${account.profile.name}' is now refreshing`,
   );
 
+  const originalSkin = { ...account.skin };
+
+  let refreshToken = credentials.refreshToken;
+  let microsoftTokens: MicrosoftTokensType | undefined;
+  let refreshed: AccountType;
+
   try {
-    const microsoftTokens: MicrosoftTokensType = await requestMicrosoftTokens({
-      "kind"        : "refresh-token",
-      "refreshToken": account.msa.refreshToken,
-    });
-    const refreshed: AccountType = await completeAuthenticationChain({
-      microsoftTokens,
+    // A previous attempt may have saved a rotated refresh token before Minecraft auth failed.
+    const snapshot = await Configs.updateAccounts((): undefined => {});
+    const stored = snapshot.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+    if (stored?.msa?.token === credentials.token) {
+      refreshToken = stored.msa.refreshToken;
+    }
+
+    microsoftTokens = await requestMicrosoftTokens({
+      "kind": "refresh-token",
+      refreshToken,
     });
 
-    return {
-      "account": refreshed,
-      "status" : "refreshed",
-    };
+    refreshed = await completeAuthenticationChain({
+      microsoftTokens,
+    });
   } catch (error: unknown) {
     log.error(
       __PRE_BUNDLED_FILENAME__,
@@ -84,9 +113,77 @@ export async function ensureFreshAccount(
       Errors.prettify(error),
     );
 
+    const rotated = microsoftTokens?.refreshToken;
+
+    if (rotated && rotated !== refreshToken) {
+      try {
+        await updateMatchingAccount(account.profile.uuid, refreshToken, (current, msa) => ({
+          ...current,
+          "msa": { ...msa, "refreshToken": rotated },
+        }));
+      } catch (writeError: unknown) {
+        log.error(
+          __PRE_BUNDLED_FILENAME__,
+          "Failed to save the rotated Microsoft refresh token:",
+          Errors.prettify(writeError),
+        );
+      }
+    }
+
     return {
       account,
       "status": "failed",
     };
   }
+
+  if (refreshed.profile.uuid !== account.profile.uuid) {
+    throw new Error("The refreshed account does not match the selected profile");
+  }
+
+  let merged: AccountType | undefined;
+  const accounts = await updateMatchingAccount(account.profile.uuid, refreshToken, current => {
+    const skin = current.skin;
+    const skinEdited = skin.id !== originalSkin.id || skin.url !== originalSkin.url
+      || skin.variant !== originalSkin.variant || skin.data !== originalSkin.data;
+
+    merged = {
+      ...current,
+      ...refreshed,
+      "profile": { ...current.profile, ...refreshed.profile },
+      "skin"   : skinEdited ? skin : { ...skin, ...refreshed.skin },
+    };
+
+    return merged;
+  });
+
+  if (merged) {
+    return { "account": merged, "status": "refreshed", accounts };
+  }
+
+  const latest = accounts.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+  return latest
+    ? { "account": latest, "status": "fresh" }
+    : { "account": refreshed, "status": "refreshed" };
+}
+
+function updateMatchingAccount(
+  uuid: string,
+  refreshToken: string,
+  update: (current: AccountType, msa: NonNullable<AccountType["msa"]>) => AccountType,
+): Promise<Array<AccountType>> {
+  return Configs.updateAccounts(current => {
+    const index = current.findIndex(({ profile }) => profile.uuid === uuid);
+    const entry = current[index];
+
+    if (entry?.msa?.refreshToken !== refreshToken) {
+      return;
+    }
+
+    const next = [...current];
+
+    next[index] = update(entry, entry.msa);
+
+    return next;
+  });
 }

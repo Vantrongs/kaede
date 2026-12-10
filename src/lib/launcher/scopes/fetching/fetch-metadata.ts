@@ -91,12 +91,13 @@ export async function readLaunchMetadata<T>(
     const result = await cachedMetadata({
       ...options, "baseDirectory": directories.base,
       "onFetch"      : () => {
-        statuses.current = LaunchStatus[scope].Fetching;
+        if (!options.signal?.aborted) statuses.current = LaunchStatus[scope].Fetching;
       },
     });
 
     return { "data": result.data as T, "bytes": result.bytes };
   } catch (error) {
+    if (options.signal?.aborted) return { "schemaFailure": false };
     const failure = error instanceof SyntaxError ? "FailedToParse"
       : (error instanceof ValidationError ? "FailedToValidate" : "FailedToFetch");
 

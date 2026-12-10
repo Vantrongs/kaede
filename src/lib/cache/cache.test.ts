@@ -65,7 +65,7 @@ test("304 renews a checked file or retries without validators", async () => {
     expect(sent.get("if-none-match")).toBe(headers.etag);
     expect(sent.get("if-modified-since")).toBe(headers["last-modified"]);
     expect(c.fetch).toHaveBeenCalledTimes(state === "good" ? 1 : 2);
-    if (state !== "good") expect(c.fetch.mock.lastCall?.[1]).toBeUndefined();
+    if (state !== "good") expect(c.fetch.mock.lastCall?.[1]?.headers).toBeUndefined();
   }
   c.fetch.mockResolvedValueOnce(new Response(null, { "status" : 304,
     "headers": { "cache-control": "max-age=60" } }));
@@ -94,7 +94,7 @@ test("changed parents and legacy formatting invalidate fresh entries", async () 
 test("parallel destinations merge and identical requests share one GET", async () => {
   using c = cache();
   const [first, second] = await Promise.all([cachedMetadata(c.request),
-    cachedMetadata(c.request),
+    cachedMetadata({ ...c.request, "relativePath": "Package/Version.json" }),
     cachedMetadata({ ...c.request, "relativePath": "other.json" })]);
 
   (first.data as { "version": number }).version = 2;
@@ -145,13 +145,15 @@ test("corrupt index is disposable and no-store removes the old cached representa
 
 test("an offline pinned version rechecks a legacy patch before offline reuse", async () => {
   using c = cache();
-  c.files.set(c.path, encode(raw));
   c.fetch.mockRejectedValueOnce(new Error("offline"));
   const request = {
     ...c.request,
+    "relativePath"       : "Package/Version.json",
     "allowUnindexedPatch": true,
     "validate"           : (value: unknown): boolean => typeof value === "object",
   };
+
+  c.files.set(c.root + request.relativePath, encode(raw));
   const result = await cachedMetadata(request);
 
   expect(result.data).toEqual({ "version": 1 });
@@ -202,7 +204,8 @@ test("competing URLs at one destination publish in request order", async () => {
 
     return new Response(JSON.stringify({ url }));
   });
-  const other = { ...c.request, "url": "https://example.org/replacement" };
+  const other = { ...c.request, "relativePath": "Package/Version.json",
+    "url"         : "https://example.org/replacement" };
   const firstRequest = cachedMetadata(c.request);
 
   await started.promise;
@@ -217,4 +220,44 @@ test("competing URLs at one destination publish in request order", async () => {
   expect(second.data).toEqual({ "url": other.url });
   expect(c.index().entries[options.relativePath].url).toBe(other.url);
   expect(c.files.get(c.path)).toEqual(second.bytes);
+});
+
+test("case variants share one index entry and no-store evicts both files", async () => {
+  using c = cache();
+  const mixed = { ...c.request, "relativePath": "Package/Version.json" };
+
+  for (const request of [mixed, c.request]) await cachedMetadata({ ...request, "ttl": 0 });
+  expect(Object.keys(c.index().entries)).toEqual([options.relativePath]);
+  expect([...c.files.keys()].sort()).toEqual([c.root + mixed.relativePath, c.root + "index.json"]);
+  c.files.set(c.path, encode(raw));
+  c.fetch.mockResolvedValueOnce(new Response("42", { "headers": { "cache-control": "no-store" } }));
+  const evicted = await cachedMetadata(c.request);
+
+  expect(evicted.data).toBe(42);
+  expect(c.index().entries).toEqual({});
+  expect([...c.files.keys()]).toEqual([c.root + "index.json"]);
+  c.fetch.mockRejectedValueOnce(new Error("offline"));
+  await expect(cachedMetadata({ ...c.request, "allowUnindexedPatch": true }))
+    .rejects.toThrow("offline");
+});
+
+test("legacy index collisions use the last valid entry and its exact filename", async () => {
+  using c = cache();
+  const mixed = "Package/Version.json";
+  const entry = {
+    "url"       : c.request.url, "freshUntil": Date.now() + 60_000, "size"      : raw.length,
+    "hash"      : { "kind": "sha256", "sum": sha(raw) },
+  };
+
+  c.files.set(c.root + mixed, encode(raw));
+  c.files.set(c.root + "index.json", encode(JSON.stringify({ "version": 1, "entries": {
+    [options.relativePath]: { ...entry, "url": "https://example.org/old" },
+    [mixed]               : entry,
+  } })));
+  const hit = await cachedMetadata(c.request);
+
+  expect(hit.bytes).toEqual(encode(raw));
+  expect(c.fetch).not.toHaveBeenCalled();
+  await cachedMetadata({ ...c.request, "relativePath": "other.json" });
+  expect(Object.keys(c.index().entries)).toEqual([options.relativePath, "other.json"]);
 });

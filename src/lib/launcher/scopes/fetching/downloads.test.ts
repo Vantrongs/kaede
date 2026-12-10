@@ -1,9 +1,12 @@
+import * as fs from "@tauri-apps/plugin-fs";
 import { expect, mock, spyOn, test } from "bun:test";
 
 import { LaunchStatus } from "@/constants/launcher.ts";
+import { cache } from "@/lib/cache/cache-fixture.ts";
 import * as storage from "@/lib/cache/storage.ts";
 import FileManager from "@/lib/file-manager";
 import Hooks from "@/lib/hooks";
+import { log } from "@/lib/logging/log.ts";
 import Network from "@/lib/network";
 import type {
   PreLaunchInformationType,
@@ -192,6 +195,73 @@ test("first downloads carry hashes and sizes even with warm-path checksums disab
     { ...entries[0], "algorithm": "sha1" },
     { "path": "two", "url": "second", "size": 0 },
   ]);
+});
+
+test("a failed sibling keeps its status when asset metadata is pending", async () => {
+  using c = cache();
+  const assetIndex = { "id": "1", "url": c.request.url, "sha1": "0".repeat(40), "size": 28 };
+  const finalizedPatch = { assetIndex } as FinalizedPatchType;
+  const necessaries = {
+    "directories": { "base": c.request.baseDirectory, "assetIndexes": "indexes" }, "statuses": {},
+  } as PreLaunchInformationType;
+  const fetching = Promise.withResolvers<void>();
+
+  c.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+    init!.signal!.addEventListener("abort", () => reject(new Error("Request cancelled")));
+    fetching.resolve();
+  }));
+  using error = spyOn(log, "error");
+
+  expect(await settleDownloadStages(async () => true, [
+    (signal): Promise<boolean> => downloadAssets({ signal, finalizedPatch, necessaries }),
+    async (): Promise<boolean> => {
+      await fetching.promise;
+      necessaries.statuses.current = LaunchStatus.Libraries.FailedToValidate;
+
+      return false;
+    },
+  ])).toBe(false);
+  expect(necessaries.statuses.current).toBe(LaunchStatus.Libraries.FailedToValidate);
+  expect(error).not.toHaveBeenCalled();
+});
+
+test("a shared asset index fetch preserves the cancelled launch's sibling failure", async () => {
+  using c = cache();
+  const body = JSON.stringify({ "objects": {} });
+  const assetIndex = {
+    "id"  : "1", "url" : c.request.url, "size": body.length,
+    "sha1": new Bun.CryptoHasher("sha1").update(body)
+      .digest("hex"),
+  };
+  const finalizedPatch = { assetIndex } as FinalizedPatchType;
+  const first = {
+    "directories": { "base": c.request.baseDirectory, "assetIndexes": "indexes" },
+    "statuses"   : {}, "instance"   : { "checksum": true },
+  } as PreLaunchInformationType;
+  const second = { ...first, "statuses": { ...first.statuses } };
+  const controller = new AbortController;
+  const diskCheck = Promise.withResolvers<fs.FileInfo>();
+
+  using overrides = new DisposableStack;
+  const stat = overrides.use(spyOn(fs, "lstat").mockImplementationOnce(() => diskCheck.promise));
+
+  overrides.use(override(FileManager, "verifyPaths", async () => []));
+  c.fetch.mockResolvedValueOnce(new Response(body));
+
+  const cancelled = downloadAssets({
+    finalizedPatch, "necessaries": first, "signal": controller.signal,
+  });
+
+  expect(stat).toHaveBeenCalledTimes(1);
+  const active = downloadAssets({ finalizedPatch, "necessaries": second });
+
+  first.statuses.current = LaunchStatus.Libraries.FailedToValidate;
+  controller.abort();
+  expect(await cancelled).toBe(false);
+  diskCheck.resolve({ "isSymlink": false } as fs.FileInfo);
+  expect(await active).toBe(true);
+  expect(c.fetch).toHaveBeenCalledTimes(1);
+  expect(first.statuses.current).toBe(LaunchStatus.Libraries.FailedToValidate);
 });
 
 test("invalid asset index sizes fail before reading or publishing", async () => {
