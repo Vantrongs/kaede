@@ -36,7 +36,11 @@ test("refresh merges by UUID against the latest persisted accounts", async () =>
   const first = profile("a");
   const second = microsoftProfile("b");
   const added = profile("c");
-  const refreshed = { ...second, "profile": { ...second.profile, "name": "updated" } };
+  const refreshed = {
+    ...second,
+    "profile": { ...second.profile, "name": "updated" },
+    "skin"   : { ...second.skin, "id": "downloaded" },
+  };
 
   using request = spyOn(tokens, "requestMicrosoftTokens").mockResolvedValue(microsoftTokens);
   using complete = spyOn(chain, "completeAuthenticationChain").mockResolvedValue(refreshed);
@@ -97,51 +101,39 @@ test("concurrent refreshes preserve both updates and recover from a failed write
     .toEqual([["a", "new"], ["b", "new"], ["added", "old"]]);
   expect(complete).toHaveBeenCalledTimes(3);
   expect(request).toHaveBeenCalledTimes(3);
-  expect(read).toHaveBeenCalledTimes(5);
+  expect(read).toHaveBeenCalledTimes(8);
 });
 
-test("Continue uses the live account after edits and aborts if it was removed", async () => {
+test("Continue returns only auth while the live accounts change", async () => {
   const selected = microsoftProfile("selected");
-  const added = profile("added");
-  const updated = { ...selected, "profile": { ...selected.profile, "name": "updated" } };
   const accounts = shallowRef([selected]);
+  const edited = [profile("added"), selected];
 
+  using read = spyOn(reads, "getAccounts").mockResolvedValue([selected]);
   using request = spyOn(tokens, "requestMicrosoftTokens").mockRejectedValue(new Error("offline"));
-  using write = spyOn(fs, "writeTextFile").mockResolvedValue();
   using confirm = spyOn(dialog, "confirm").mockImplementation(async () => {
-    accounts.value = [added, updated];
+    accounts.value = edited;
 
     return true;
   });
 
-  const result = await resolveAccountAtIndex(accounts, 0);
-
-  expect(result?.auth.username).toBe("updated");
-  expect(result?.accounts).toBe(accounts.value);
-  expect(accounts.value).toEqual([added, updated]);
-  confirm.mockImplementation(async () => {
-    accounts.value = [added];
-
-    return true;
-  });
-  expect(await resolveAccountAtIndex(accounts, 1)).toBeUndefined();
-  expect(accounts.value).toEqual([added]);
-  expect(request).toHaveBeenCalledTimes(2);
-  expect(write).not.toHaveBeenCalled();
-});
-
-test("a fresh launch keeps edits made before account resolution finishes", async () => {
-  const selected = profile("selected");
-  const accounts = shallowRef([selected]);
-  const launching = resolveAccountAtIndex(accounts, 0);
-  const updated = [profile("added"), selected];
-
-  accounts.value = updated;
-  const result = await launching;
+  const result = await resolveAccountAtIndex(accounts.value, 0);
 
   expect(result?.auth.uuid).toBe("selected");
-  expect(result?.accounts).toBe(updated);
-  expect(accounts.value).toBe(updated);
+  expect(result?.accounts).toBeUndefined();
+  expect(accounts.value).toBe(edited);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(confirm).toHaveBeenCalledTimes(1);
+});
+
+test("an ephemeral offline account launches from an array without storage", async () => {
+  using read = spyOn(reads, "getAccounts").mockResolvedValue([]);
+  const result = await resolveAccountAtIndex([profile("ephemeral")], 0);
+
+  expect(result?.auth.uuid).toBe("ephemeral");
+  expect(result?.accounts).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
 });
 
 test("launches and profile refresh share one request and rotated-token write", async () => {
@@ -174,7 +166,7 @@ test("launches and profile refresh share one request and rotated-token write", a
   expect(launchResult?.auth.token).toBe("new");
   expect(firstResult?.auth).toEqual(launchResult?.auth);
   expect(profileResult.account).toEqual(refreshed);
-  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(2);
   expect(request).toHaveBeenCalledTimes(1);
   expect(complete).toHaveBeenCalledTimes(1);
   expect(write).toHaveBeenCalledTimes(1);
@@ -197,7 +189,111 @@ test("a failed refresh releases the UUID for a later retry", async () => {
   expect(failure.status).toBe("failed");
   expect(retry.status).toBe("refreshed");
   expect(complete).toHaveBeenCalledTimes(1);
-  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(3);
   expect(request).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+test("a fresh launch survives both a failed forced refresh and a rejected write", async () => {
+  const payload = btoa(JSON.stringify({ "exp": (Date.now() / 1000) + 3600 }));
+  const account = {
+    ...microsoftProfile("a"),
+    "msa": { "token": `header.${payload}.signature`, "refreshToken": "a" },
+  };
+
+  using read = spyOn(reads, "getAccounts").mockResolvedValue([account]);
+  using request = spyOn(tokens, "requestMicrosoftTokens")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue(microsoftTokens);
+  using complete = spyOn(chain, "completeAuthenticationChain").mockResolvedValue(account);
+  using write = spyOn(fs, "writeTextFile").mockRejectedValue(new Error("disk full"));
+  using confirm = spyOn(dialog, "confirm").mockResolvedValue(false);
+
+  const first = ensureFreshAccount(account, true);
+  const launching = resolveAccountAtIndex([account], 0);
+
+  const [failed, launched] = await Promise.all([first, launching]);
+
+  expect(failed.status).toBe("failed");
+  expect(launched?.auth.token).toBe(account.msa.token);
+
+  const second = ensureFreshAccount(account, true);
+  const retry = resolveAccountAtIndex([account], 0);
+
+  await expect(second).rejects.toThrow("Failed to save");
+  const retried = await retry;
+
+  expect(retried?.auth.token).toBe(account.msa.token);
+  expect(confirm).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+test("a retry uses the saved rotation and preserves concurrent skin edits", async () => {
+  const account = microsoftProfile("a");
+  const edited = { ...account, "skin": { ...account.skin, "id": "custom" } };
+  let stored = [account];
+
+  using read = spyOn(reads, "getAccounts").mockImplementation(async () => stored);
+  using write = spyOn(fs, "writeTextFile").mockImplementation(async (_, json) => {
+    stored = JSON.parse(json);
+  });
+  using request = spyOn(tokens, "requestMicrosoftTokens").mockResolvedValue(microsoftTokens);
+  using complete = spyOn(chain, "completeAuthenticationChain")
+    .mockRejectedValueOnce(new Error("Xbox unavailable"))
+    .mockImplementationOnce(async () => {
+      account.skin.id = edited.skin.id;
+      await Configs.updateAccounts(current => current.map(entry => ({
+        ...entry, "skin": account.skin,
+      })));
+
+      return {
+        ...account,
+        "msa" : { "token": "new", "refreshToken": microsoftTokens.refreshToken },
+        "skin": { ...account.skin, "id": "remote" },
+      };
+    });
+
+  const failed = await ensureFreshAccount(account);
+
+  expect(failed.status).toBe("failed");
+  expect(stored).toEqual([{
+    ...account, "msa": { "token": "expired", "refreshToken": microsoftTokens.refreshToken },
+  }]);
+  const retry = await ensureFreshAccount(account);
+
+  expect(request.mock.calls[1][0]).toEqual({
+    "kind": "refresh-token", "refreshToken": microsoftTokens.refreshToken,
+  });
+  expect(retry.status).toBe("refreshed");
+  expect(retry.account.skin).toEqual(edited.skin);
+  expect(stored[0].skin).toEqual(edited.skin);
+  expect(stored[0].msa?.token).toBe("new");
+  expect(read).toHaveBeenCalledTimes(5);
+  expect(write).toHaveBeenCalledTimes(3);
+  expect(complete).toHaveBeenCalledTimes(2);
+});
+
+test("saving a partial rotation respects newer sessions, removal and write failures", async () => {
+  const account = microsoftProfile("a");
+  const signedIn = { ...account, "msa": { "token": "new-sign-in", "refreshToken": "new-session" } };
+
+  using request = spyOn(tokens, "requestMicrosoftTokens").mockResolvedValue(microsoftTokens);
+  using complete = spyOn(chain, "completeAuthenticationChain").mockRejectedValue(new Error("Xbox"));
+  using read = spyOn(reads, "getAccounts");
+  using write = spyOn(fs, "writeTextFile").mockRejectedValue(new Error("disk full"));
+
+  for (const latest of [[signedIn], [], [account]]) {
+    read.mockResolvedValueOnce([account]).mockResolvedValueOnce(latest);
+
+    const result = await ensureFreshAccount(account);
+
+    expect(result).toEqual({ account, "status": "failed" });
+  }
+
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(complete).toHaveBeenCalledTimes(3);
   expect(write).toHaveBeenCalledTimes(1);
 });

@@ -1096,9 +1096,9 @@ declare const _default$11: {
 };
 declare function buildLaunchAuth(account: AccountType): LaunchAuthType;
 declare function ensureFreshAccount(account: AccountType, forceRefresh?: boolean): Promise<EnsureFreshResultType>;
-declare function resolveLaunchAccount(accounts: Array<AccountType> | WrappedAccountsType): Promise<{
+declare function resolveLaunchAccount(accounts: Array<AccountType>): Promise<{
 	"auth": LaunchAuthType;
-	"accounts": Array<AccountType>;
+	"accounts"?: Array<AccountType>;
 } | undefined>;
 declare function signInWithMicrosoft({ onStatus, }?: {
 	"onStatus"?: (status: SignInStatusType) => void;

@@ -47,10 +47,6 @@ export async function ensureFreshAccount(
   const uuid = account.profile.uuid;
   const pending = pendingRefreshes.get(uuid);
 
-  if (pending) {
-    return pending;
-  }
-
   const payload: Record<string, unknown> | null = decodeJwtPayload(account.msa.token);
   const expiration: number = typeof payload?.exp === "number"
     ? payload.exp * 1000
@@ -63,13 +59,18 @@ export async function ensureFreshAccount(
       `The Minecraft token of '${account.profile.name}' is still fresh`,
     );
 
-    return {
-      account,
-      "status": "fresh",
-    };
+    const fresh = { account, "status": "fresh" } as const;
+
+    return pending
+      ? pending.then(result => (result.status === "failed" ? fresh : result), () => fresh)
+      : fresh;
   }
 
-  const refresh = refreshAccount(account, account.msa.refreshToken)
+  if (pending) {
+    return pending;
+  }
+
+  const refresh = refreshAccount(account, account.msa)
     .finally(() => pendingRefreshes.delete(uuid));
 
   pendingRefreshes.set(uuid, refresh);
@@ -79,17 +80,28 @@ export async function ensureFreshAccount(
 
 async function refreshAccount(
   account: AccountType,
-  refreshToken: string,
+  credentials: NonNullable<AccountType["msa"]>,
 ): Promise<EnsureFreshResultType> {
   log.warn(
     __PRE_BUNDLED_FILENAME__,
     `The Minecraft token of '${account.profile.name}' is now refreshing`,
   );
 
+  const originalSkin = { ...account.skin };
+
+  // A previous attempt may have saved a rotated refresh token before Minecraft auth failed.
+  const snapshot = await Configs.updateAccounts((): undefined => {});
+  const stored = snapshot.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+  const refreshToken = stored?.msa?.token === credentials.token
+    ? stored.msa.refreshToken
+    : credentials.refreshToken;
+
+  let microsoftTokens: MicrosoftTokensType | undefined;
   let refreshed: AccountType;
 
   try {
-    const microsoftTokens: MicrosoftTokensType = await requestMicrosoftTokens({
+    microsoftTokens = await requestMicrosoftTokens({
       "kind": "refresh-token",
       refreshToken,
     });
@@ -104,6 +116,23 @@ async function refreshAccount(
       Errors.prettify(error),
     );
 
+    const rotated = microsoftTokens?.refreshToken;
+
+    if (rotated && rotated !== refreshToken) {
+      try {
+        await updateMatchingAccount(account.profile.uuid, refreshToken, (current, msa) => ({
+          ...current,
+          "msa": { ...msa, "refreshToken": rotated },
+        }));
+      } catch (writeError: unknown) {
+        log.error(
+          __PRE_BUNDLED_FILENAME__,
+          "Failed to save the rotated Microsoft refresh token:",
+          Errors.prettify(writeError),
+        );
+      }
+    }
+
     return {
       account,
       "status": "failed",
@@ -114,24 +143,50 @@ async function refreshAccount(
     throw new Error("The refreshed account does not match the selected profile");
   }
 
-  const accounts = await Configs.updateAccounts(current => {
-    const index = current.findIndex(({ profile }) => profile.uuid === account.profile.uuid);
+  let merged: AccountType | undefined;
+  const accounts = await updateMatchingAccount(account.profile.uuid, refreshToken, current => {
+    const skin = current.skin;
+    const skinEdited = skin.id !== originalSkin.id || skin.url !== originalSkin.url
+      || skin.variant !== originalSkin.variant || skin.data !== originalSkin.data;
 
-    if (index === -1 || current[index].msa?.refreshToken !== refreshToken) {
+    merged = {
+      ...current,
+      ...refreshed,
+      "profile": { ...current.profile, ...refreshed.profile },
+      "skin"   : skinEdited ? skin : { ...skin, ...refreshed.skin },
+    };
+
+    return merged;
+  });
+
+  if (merged) {
+    return { "account": merged, "status": "refreshed", accounts };
+  }
+
+  const latest = accounts.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+  return latest
+    ? { "account": latest, "status": "fresh" }
+    : { "account": refreshed, "status": "refreshed" };
+}
+
+function updateMatchingAccount(
+  uuid: string,
+  refreshToken: string,
+  update: (current: AccountType, msa: NonNullable<AccountType["msa"]>) => AccountType,
+): Promise<Array<AccountType>> {
+  return Configs.updateAccounts(current => {
+    const index = current.findIndex(({ profile }) => profile.uuid === uuid);
+    const entry = current[index];
+
+    if (entry?.msa?.refreshToken !== refreshToken) {
       return;
     }
 
     const next = [...current];
 
-    next[index] = refreshed;
+    next[index] = update(entry, entry.msa);
 
     return next;
   });
-  const stored = accounts.find(({ profile }) => profile.uuid === account.profile.uuid);
-
-  if (stored && stored !== refreshed) {
-    return { "account": stored, "status": "fresh" };
-  }
-
-  return { "account": refreshed, "status": "refreshed", "accounts": stored && accounts };
 }

@@ -92,18 +92,17 @@ function createLogSink(instanceId: string): (lines: Array<string>) => void {
 }
 
 async function resolveLaunchAccount(): Promise<LaunchAuthType | undefined> {
-  const resolved = await Auth.resolveLaunchAccount(accounts);
+  const selectedUuid = accounts.value[globalStates.selected.account]?.profile.uuid;
+  const resolved = await Auth.resolveLaunchAccount(accounts.value);
 
-  return resolved?.auth;
-}
-
-const getJavaMajor = async (javaPath?: string): Promise<number> => {
-  if (javaPath || !GlobalInternals.javaMajor) {
-    return Launcher.fetchJavaMajor(javaPath);
+  if (resolved?.accounts) {
+    accounts.value = resolved.accounts;
   }
 
-  return GlobalInternals.javaMajor;
-};
+  if (resolved && accounts.value.some(({ profile }) => profile.uuid === selectedUuid)) {
+    return resolved.auth;
+  }
+}
 
 async function launchInstance(instanceId?: string, options?: Partial<{
   "javaPath"  : string;
@@ -126,7 +125,7 @@ async function launchInstance(instanceId?: string, options?: Partial<{
   launches[instanceId] = {
     instanceId,
     "launching": 1,
-    "current"  : undefined,
+    "current"  : LaunchStatus.General.Starting,
     "downloads": {
       "current": markRaw(new Map<string, [number, number]>),
       "success": 0,
@@ -138,18 +137,26 @@ async function launchInstance(instanceId?: string, options?: Partial<{
   const statuses: LauncherStatusesType = launches[instanceId];
   const startTime: number = performance.now();
 
-  statuses.current = LaunchStatus.General.Starting;
-
   try {
     const onInput = createLogSink(instanceId);
 
-    const [javaMajor, account]: [number, LaunchAuthType | undefined] =
-      await Promise.all([getJavaMajor(options?.javaPath), resolveLaunchAccount()]);
+    const effectiveJava = options?.javaPath || currentInstance.instance.javaBinary || "java";
+    const major = effectiveJava === "java" && GlobalInternals.javaMajor !== undefined
+      ? GlobalInternals.javaMajor
+      : Launcher.fetchJavaMajor(effectiveJava);
+    const [javaMajor, account] = await Promise.all([major, resolveLaunchAccount()]);
+
+    if (!account) {
+      statuses.launching = 0;
+      statuses.current = LaunchStatus.General.Aborted;
+
+      return;
+    }
 
     const { success, process }: LaunchResponseType = await Launcher.handleLaunch({
       "instance"       : currentInstance.instance,
       "userPreferences": {
-        "javaBinary": options?.javaPath ?? currentInstance.instance.javaBinary,
+        "javaBinary": effectiveJava,
         "javaMajor" : javaMajor,
         "versions"  : currentInstance.instance.patchVersions,
         account,
@@ -176,8 +183,7 @@ async function launchInstance(instanceId?: string, options?: Partial<{
     );
   }
 
-  const endTime: number = performance.now();
-  const totalTime: string = (endTime - startTime).toFixed(2);
+  const totalTime: string = (performance.now() - startTime).toFixed(2);
 
   log.info(
     __PRE_BUNDLED_FILENAME__,

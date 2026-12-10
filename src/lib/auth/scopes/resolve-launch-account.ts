@@ -17,35 +17,33 @@
  */
 
 import { confirm } from "@tauri-apps/plugin-dialog";
-import { isRef, unref } from "vue";
 
 import { buildLaunchAuth } from "@/lib/auth/scopes/build-launch-auth.ts";
 import { ensureFreshAccount } from "@/lib/auth/scopes/ensure-fresh-account.ts";
-import Configs from "@/lib/configs";
 import { log } from "@/lib/logging/log.ts";
 import { globalStates } from "@/states/global.ts";
 import type { LaunchAuthType } from "@/types/auth/microsoft-auth.type.ts";
-import type { AccountType, WrappedAccountsType } from "@/types/configs/account.type.ts";
+import type { AccountType } from "@/types/configs/account.type.ts";
 
 /**
  * Returning undefined means no instance will be launched
  *
- * @param accounts - live accounts or a snapshot of stored accounts
+ * @param accounts - accounts available for this launch
  */
 export async function resolveLaunchAccount(
-  accounts: Array<AccountType> | WrappedAccountsType,
+  accounts: Array<AccountType>,
 ): Promise<{
-  "auth"    : LaunchAuthType;
-  "accounts": Array<AccountType>;
+  "auth"     : LaunchAuthType;
+  "accounts"?: Array<AccountType>;
 } | undefined> {
   return resolveAccountAtIndex(accounts, globalStates.selected.account);
 }
 
 export async function resolveAccountAtIndex(
-  accounts: Array<AccountType> | WrappedAccountsType,
+  accounts: Array<AccountType>,
   selectedIndex: number,
 ): ReturnType<typeof resolveLaunchAccount> {
-  const activeAccount: AccountType | undefined = unref(accounts)[selectedIndex];
+  const activeAccount: AccountType | undefined = accounts[selectedIndex];
 
   if (!activeAccount) {
     log.info(
@@ -76,19 +74,8 @@ export async function resolveAccountAtIndex(
       return;
     }
 
-    if (isRef(accounts)) {
-      accounts.value = result.accounts;
-    }
-
     return { "auth": buildLaunchAuth(result.account), "accounts": result.accounts };
   }
 
-  const current = isRef(accounts)
-    ? accounts.value
-    : await Configs.updateAccounts((): undefined => {});
-  const selected = current.find(({ profile }) => profile.uuid === activeAccount.profile.uuid);
-
-  if (selected) {
-    return { "auth": buildLaunchAuth(selected), "accounts": current };
-  }
+  return { "auth": buildLaunchAuth(result.account) };
 }
