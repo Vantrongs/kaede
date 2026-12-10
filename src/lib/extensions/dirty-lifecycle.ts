@@ -161,7 +161,7 @@ export async function setExtensionEnabled(
       );
     }
   };
-  const operation = (previous ?? Promise.resolve()).then(run);
+  const operation = (previous ?? Promise.resolve()).then(run, run);
 
   pending.set(key, operation);
   try {

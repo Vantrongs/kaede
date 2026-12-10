@@ -1,5 +1,7 @@
 import { expect, mock, test } from "bun:test";
+import { nextTick, reactive, toRaw, watch } from "vue";
 
+import { readGrant, writeGrant } from "./grant-store.ts";
 import { PermissionService } from "./request-permissions.ts";
 
 const firstHash = "a".repeat(64);
@@ -68,6 +70,61 @@ test("inherited artifact buckets and permission decisions never authorize a requ
     expect(inherited["time::date"]).toBe(true);
   }
 });
+
+test("a ref-shaped decision prompts and persists the answer through the deep watcher", async () => {
+  const settings = reactive({
+    "permissions": { [key]: { "log::read": { "__v_isRef": true, "value": true } } },
+  });
+  const saved = mock();
+  const stop = watch(() => settings, saved, { "deep": true });
+
+  try {
+    expect(readGrant(settings, key, "log::read")).toBeUndefined();
+    const service = new PermissionService(settings);
+    const request = service.request(["log::read"], "plugin", firstHash);
+
+    await Promise.resolve();
+    expect(service.answer(service.prompt.value!.id, false)).toBe(true);
+    expect(await request).toEqual([false]);
+    await nextTick();
+    expect(toRaw(settings).permissions).toHaveProperty([key, "log::read"], false);
+    expect(saved).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+  }
+});
+
+for (const level of ["store", "bucket"]) {
+  test.each([
+    { "__v_isRef": true, "__v_isReadonly": true, "value": {} },
+    { "__v_skip": true },
+    { "__v_isReadonly": true },
+    { "__v_isReactive": true },
+    { "__v_raw": { [key]: { "log::read": true }, "log::read": true } },
+  ])(`repairs a marked ${level} and persists sibling grants (%j)`, async marker => {
+    const sibling = { "valid-perm": true };
+    const permissions: Record<string, unknown> = level === "store"
+      ? { ...marker, [key]: sibling, "junk": 7 }
+      : { [key]: { ...marker, ...sibling, "junk": 7 } };
+    const settings = reactive({ permissions });
+    const saved = mock();
+    const stop = watch(() => settings, saved, { "deep": true });
+
+    try {
+      expect(readGrant(settings, key, "log::read")).toBeUndefined();
+      writeGrant(settings, key, "log::read", false);
+      await nextTick();
+      const store = toRaw(settings).permissions;
+
+      expect(store[key]).toEqual({ ...sibling, "log::read": false });
+      expect(Object.keys(store).some(name => name.startsWith("__v_"))).toBe(false);
+      expect(store).not.toHaveProperty("junk");
+      expect(saved).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+}
 
 test("queued batches keep their inputs, cooldowns and grant identities", async () => {
   let now = 0;
