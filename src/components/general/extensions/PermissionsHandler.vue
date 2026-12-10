@@ -8,7 +8,7 @@ import Permissions from "@/constants/permissions.ts";
 import { PermissionService, permissionSession } from "@/lib/permissions/request-permissions.ts";
 import { globalStates } from "@/states/global.ts";
 
-const service = new PermissionService(globalStates.extensions.permissions);
+const service = new PermissionService(globalStates.extensions);
 
 permissionSession.value = service;
 const prompt = service.prompt;

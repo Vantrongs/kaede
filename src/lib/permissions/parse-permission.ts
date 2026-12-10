@@ -41,6 +41,9 @@ export function parsePermission(raw: unknown): ParsedPermission | undefined {
       try {
         const url = new URL(tail.slice(boundary + 2));
 
+        if (url.username || url.password) {
+          return;
+        }
         const scopedPath = !url.href.includes("?") && !url.href.includes("#");
 
         if (scopedPath && (url.protocol === "https:" || url.protocol === "http:")) {

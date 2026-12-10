@@ -18,11 +18,11 @@
 
 import { shallowRef } from "vue";
 
+import { type GrantSettings, readGrant, writeGrant } from "@/lib/permissions/grant-store.ts";
 import { parsePermission } from "@/lib/permissions/parse-permission.ts";
 
 export const PermissionCooldownMs = 5000;
 
-type GrantStore = Record<string, Record<string, boolean>>;
 type Prompt = { "id": number; "extension": string; "permission": string; "deadline": number };
 
 export function artifactGrantKey(hash: unknown): string {
@@ -45,7 +45,9 @@ export class PermissionService {
   private resolve?: (allowed: boolean) => void;
   private reject? : (error: Error) => void;
 
-  constructor(private store: GrantStore, private now: () => number = () => performance.now()) {}
+  constructor(
+    private settings: GrantSettings, private now: () => number = () => performance.now(),
+  ) {}
 
   async request(
     input: unknown, extension: string, artifactSha256: string,
@@ -76,9 +78,9 @@ export class PermissionService {
       const granted: Array<string | false> = [];
 
       for (const permission of batch) {
-        let allowed = this.store[key]?.[permission];
+        let allowed = readGrant(this.settings, key, permission);
 
-        if (typeof allowed !== "boolean") {
+        if (allowed === undefined) {
           allowed = await new Promise<boolean>((resolve, reject) => {
             this.resolve = resolve;
             this.reject = reject;
@@ -92,8 +94,7 @@ export class PermissionService {
           if (this.disposed) {
             throw new Error("Permission session closed");
           }
-          this.store[key] ??= {};
-          this.store[key][permission] = allowed;
+          writeGrant(this.settings, key, permission, allowed);
         }
         granted.push(allowed ? permission : false);
       }

@@ -18,6 +18,7 @@
 
 import "ses";
 
+import { writeGrant } from "@/lib/permissions/grant-store.ts";
 import { handlePermission } from "@/lib/permissions/handle-permission.ts";
 import { parsePermission } from "@/lib/permissions/parse-permission.ts";
 import { artifactGrantKey } from "@/lib/permissions/request-permissions.ts";
@@ -33,7 +34,6 @@ export function grantStaticPermissions({
   "artifactSha256": string;
   "permissions"?  : Array<PermissionType>;
 }): Record<string, unknown> {
-  const currentPermissions = globalStates.extensions.permissions;
   const scopedThis: Record<string, unknown> = {};
 
   const key = artifactGrantKey(artifactSha256);
@@ -45,10 +45,7 @@ export function grantStaticPermissions({
     scopedThis[permission] = handlePermission(permission, id);
   }
   for (const permission of Object.keys(scopedThis)) {
-    currentPermissions[key] ??= {};
-    if (currentPermissions[key][permission] !== true) {
-      currentPermissions[key][permission] = true;
-    }
+    writeGrant(globalStates.extensions, key, permission, true);
   }
 
   return harden(scopedThis);

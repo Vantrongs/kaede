@@ -64,27 +64,31 @@ async function applyEnabled(
   ));
 
   if (!enabled) {
-    const wasActive = active.has(artifactSha256);
-
     // Each sandbox compartment captures the permission session that created it.
     if (!owner && existing && metadata.type === "sandbox") {
-      active.delete(artifactSha256);
       extensionStates.executed = extensionStates.executed.filter(entry => entry !== existing);
     }
     if (setting) {
       setting.enabled = false;
     }
-    if (existing && wasActive) {
+    if (existing && active.has(artifactSha256)) {
       try {
         await existing.api.disable();
       } catch (error) {
         log.error(__PRE_BUNDLED_FILENAME__, `Failed to disable '${id}':`, Errors.prettify(error));
 
         return;
+      } finally {
+        active.delete(artifactSha256);
       }
-      active.delete(artifactSha256);
       if (setting && owner === session) {
-        await existing.api.afterDisable();
+        try {
+          await existing.api.afterDisable();
+        } catch (error) {
+          log.error(
+            __PRE_BUNDLED_FILENAME__, `afterDisable failed for '${id}':`, Errors.prettify(error),
+          );
+        }
       }
     }
 
