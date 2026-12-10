@@ -36,17 +36,30 @@ fn next_id() -> u64 {
 
 const MAX_DRAIN_BATCH: usize = 64;
 pub(super) const MAX_OUTPUT_BATCHES: usize = 8;
+const MAX_OUTPUT_PER_TURN: usize = MAX_OUTPUT_BATCHES;
 const DRAIN_PAUSE: Duration = Duration::from_millis(8);
 const WAKE_RETRY_DELAY: Duration = Duration::from_millis(16);
 
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+enum Lane {
+    Control,
+    Process,
+}
+
 #[derive(Default)]
 struct Pending {
     actions: VecDeque<Task>,
+    output: VecDeque<Task>,
     scheduled: bool,
     draining: bool,
     closed: bool,
+}
+
+impl Pending {
+    fn has_work(&self) -> bool {
+        !self.actions.is_empty() || (!self.closed && !self.output.is_empty())
+    }
 }
 
 pub(super) struct Queue {
@@ -61,7 +74,7 @@ impl Drop for Drain<'_> {
     fn drop(&mut self) {
         let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.draining = false;
-        if !pending.actions.is_empty() && !pending.scheduled {
+        if pending.has_work() && !pending.scheduled {
             pending.scheduled = true;
             drop(pending);
             // Wry executes main-thread posts inline. Post the next turn from a worker.
@@ -98,19 +111,27 @@ impl Queue {
         })
     }
 
-    fn push(self: &Arc<Self>, task: Task) -> tauri::Result<()> {
-        if self.enqueue(task)? {
+    fn push(
+        self: &Arc<Self>,
+        lane: Lane,
+        task: impl FnOnce() + Send + 'static,
+    ) -> tauri::Result<()> {
+        if self.enqueue(lane, task)? {
             self.schedule();
         }
         Ok(())
     }
 
-    fn enqueue(&self, task: Task) -> tauri::Result<bool> {
+    fn enqueue(&self, lane: Lane, task: impl FnOnce() + Send + 'static) -> tauri::Result<bool> {
+        let task: Task = Box::new(task);
         let mut pending = self.pending.lock().unwrap();
         if pending.closed {
             return Err(tauri::Error::FailedToReceiveMessage);
         }
-        pending.actions.push_back(task);
+        match lane {
+            Lane::Control => pending.actions.push_back(task),
+            Lane::Process => pending.output.push_back(task),
+        }
         let wake = !pending.scheduled && !pending.draining;
         if wake {
             pending.scheduled = true;
@@ -126,7 +147,7 @@ impl Queue {
                 tokio::time::sleep(WAKE_RETRY_DELAY).await;
                 {
                     let mut pending = queue.pending.lock().unwrap();
-                    if pending.closed || pending.actions.is_empty() {
+                    if !pending.has_work() {
                         pending.scheduled = false;
                         return;
                     }
@@ -151,8 +172,17 @@ impl Queue {
         pending.draining = true;
         _drain = Drain(self);
         let mut delivered = 0;
+        let mut output_delivered = 0;
         while pending.closed || delivered < MAX_DRAIN_BATCH {
-            let Some(action) = pending.actions.pop_front() else {
+            let action = if let Some(action) = pending.actions.pop_front() {
+                action
+            } else if !pending.closed && output_delivered < MAX_OUTPUT_PER_TURN {
+                let Some(output) = pending.output.pop_front() else {
+                    break;
+                };
+                output_delivered += 1;
+                output
+            } else {
                 break;
             };
             delivered += 1;
@@ -184,7 +214,11 @@ impl Dispatcher {
     }
 
     pub(super) fn shutdown(&self) {
-        self.queue.pending.lock().unwrap().closed = true;
+        {
+            let mut pending = self.queue.pending.lock().unwrap();
+            pending.closed = true;
+            pending.output.clear();
+        }
         self.queue.output_slots.close();
         self.queue.drain(false);
         let pending = REPLIES.take();
@@ -217,31 +251,40 @@ impl Dispatcher {
     }
 }
 
+pub(super) enum ProcessEvent {
+    Output,
+    Error,
+    Exited,
+}
+
 pub(super) async fn emit<R: tauri::Runtime>(
     app: &'static AppHandle<R>,
-    event: &'static str,
+    event: ProcessEvent,
     payload: impl serde::Serialize,
 ) -> tauri::Result<()> {
     let dispatcher = app.state::<Dispatcher>().inner();
-    let permit = if event == "process-output" {
-        Some(
-            dispatcher
-                .queue
-                .output_slots
-                .acquire()
-                .await
-                .map_err(|_| tauri::Error::FailedToReceiveMessage)?,
-        )
-    } else {
-        None
+    let (name, permit) = match event {
+        ProcessEvent::Output => (
+            "process-output",
+            Some(
+                dispatcher
+                    .queue
+                    .output_slots
+                    .acquire()
+                    .await
+                    .map_err(|_| tauri::Error::FailedToReceiveMessage)?,
+            ),
+        ),
+        ProcessEvent::Error => ("process-error", None),
+        ProcessEvent::Exited => ("process-exited", None),
     };
     let json = serde_json::to_string(&payload)?;
-    dispatcher.queue.push(Box::new(move || {
+    dispatcher.queue.push(Lane::Process, move || {
         let _permit = permit;
-        if let Err(error) = app.emit_str(event, json) {
-            log::warn!("Failed to emit {event}: {error}");
+        if let Err(error) = app.emit_str(name, json) {
+            log::warn!("Failed to emit {name}: {error}");
         }
-    }))
+    })
 }
 
 struct Completion {
@@ -252,12 +295,12 @@ struct Completion {
 impl Completion {
     fn finish(&mut self, reply: Reply) {
         if let Some(id) = self.id.take() {
-            if let Err(error) = self.queue.push(Box::new(move || {
+            if let Err(error) = self.queue.push(Lane::Control, move || {
                 let respond = REPLIES.with_borrow_mut(|pending| pending.remove(&id));
                 if let Some(respond) = respond {
                     respond(reply);
                 }
-            })) {
+            }) {
                 log::debug!("IPC response could not reach the event loop: {error}");
             }
         }
@@ -331,9 +374,9 @@ struct ChannelHandle {
 impl Drop for ChannelHandle {
     fn drop(&mut self) {
         let id = self.id;
-        let _ = self.queue.push(Box::new(move || {
+        let _ = self.queue.push(Lane::Control, move || {
             drop(CHANNELS.with_borrow_mut(|channels| channels.remove(&id)));
-        }));
+        });
     }
 }
 
@@ -361,9 +404,9 @@ fn worker_channel<T>(native: Channel, queue: Arc<Queue>, delivery: Delivery) -> 
         Delivery::Wait => Channel::new(move |body| {
             let (tx, rx) = std::sync::mpsc::channel();
             let id = handle.id;
-            handle.queue.push(Box::new(move || {
+            handle.queue.push(Lane::Control, move || {
                 let _ = tx.send(deliver(id, body));
-            }))?;
+            })?;
             rx.recv()
                 .map_err(|_| tauri::Error::FailedToReceiveMessage)?
         }),
@@ -377,10 +420,10 @@ fn worker_channel<T>(native: Channel, queue: Arc<Queue>, delivery: Delivery) -> 
                 }
                 let latest = slot.clone();
                 let id = handle.id;
-                let wake = handle.queue.enqueue(Box::new(move || {
+                let wake = handle.queue.enqueue(Lane::Control, move || {
                     let body = latest.lock().unwrap().take().expect("queued snapshot");
                     let _ = deliver(id, body);
-                }))?;
+                })?;
                 *pending = Some(body);
                 drop(pending);
                 // On the event thread a wakeup can deliver inline.
@@ -411,6 +454,7 @@ pub(super) mod tests {
         ipc::{CallbackFn, InvokeResponse},
         test::{mock_builder, mock_context, noop_assets, INVOKE_KEY},
         webview::InvokeRequest,
+        Listener,
     };
 
     fn event_queue() -> (Post, mpsc::Receiver<Task>) {
@@ -438,7 +482,7 @@ pub(super) mod tests {
         let (wake, tasks) = event_queue();
         let queue = Queue::new(wake);
         for action in actions {
-            queue.push(Box::new(action)).unwrap();
+            queue.push(Lane::Control, action).unwrap();
         }
         tasks.try_recv().unwrap()();
         assert!(tasks.try_recv().is_err());
@@ -510,7 +554,7 @@ pub(super) mod tests {
             channel.send("final").unwrap();
             drop(channel);
             queue
-                .push(Box::new(move || report.send("reply".into()).unwrap()))
+                .push(Lane::Control, move || report.send("reply".into()).unwrap())
                 .unwrap();
             rendezvous.wait();
         });
@@ -534,12 +578,14 @@ pub(super) mod tests {
         let (wake, tasks) = event_queue();
         let queue = Queue::new(wake);
         let (sent, received) = mpsc::channel();
-        queue.push(Box::new(|| panic!("action failed"))).unwrap();
         queue
-            .push(Box::new(|| std::panic::panic_any(PanicOnDrop)))
+            .push(Lane::Control, || panic!("action failed"))
             .unwrap();
         queue
-            .push(Box::new(move || sent.send(()).unwrap()))
+            .push(Lane::Control, || std::panic::panic_any(PanicOnDrop))
+            .unwrap();
+        queue
+            .push(Lane::Control, move || sent.send(()).unwrap())
             .unwrap();
 
         tasks.try_recv().unwrap()();
@@ -603,12 +649,28 @@ pub(super) mod tests {
             .build(mock_context(noop_assets()))
             .unwrap();
         let handle = APP.get_or_init(|| app.handle().clone());
-        for i in 0..MAX_OUTPUT_BATCHES {
-            emit(handle, "process-output", i).await.unwrap();
+        let (sent, events) = mpsc::channel();
+        for name in ["process-output", "process-error", "process-exited"] {
+            let sent = sent.clone();
+            app.listen(name, move |_| sent.send(name).unwrap());
         }
-        let mut blocked = std::pin::pin!(emit(handle, "process-output", MAX_OUTPUT_BATCHES));
+        dispatcher
+            .queue
+            .push(Lane::Control, move || sent.send("reply").unwrap())
+            .unwrap();
+        for i in 0..MAX_OUTPUT_BATCHES {
+            emit(handle, ProcessEvent::Output, i).await.unwrap();
+        }
+        for event in [ProcessEvent::Error, ProcessEvent::Exited] {
+            assert!(matches!(
+                futures_util::poll!(std::pin::pin!(emit(handle, event, 7))),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        }
+        let mut blocked = std::pin::pin!(emit(handle, ProcessEvent::Output, MAX_OUTPUT_BATCHES));
         assert!(futures_util::poll!(&mut blocked).is_pending());
         dispatcher.shutdown();
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), ["reply"]);
         assert!(matches!(
             blocked.await,
             Err(tauri::Error::FailedToReceiveMessage)
@@ -620,6 +682,71 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn refilling_output_yields_to_an_invoke_reply_and_the_next_turn() {
+        static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
+            std::sync::OnceLock::new();
+        let (dispatcher, tasks, workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(dispatcher)
+            .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (sent, received) = mpsc::channel();
+        let (refilled, refill) = mpsc::channel();
+        let output = sent.clone();
+        app.listen("process-output", move |event| {
+            let index: usize = serde_json::from_str(event.payload()).unwrap();
+            output.send(Some(index)).unwrap();
+            if index == 1 {
+                // The first callback released a permit. Resume once its replacement and reply are queued.
+                refill.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        });
+        for i in 0..MAX_OUTPUT_BATCHES {
+            emit(handle, ProcessEvent::Output, i).await.unwrap();
+        }
+        invoke(
+            window.as_ref(),
+            "hash_request_md5",
+            b"abc".to_vec().into(),
+            move |reply| {
+                assert!(matches!(reply, InvokeResponse::Ok(_)));
+                sent.send(None).unwrap();
+            },
+        );
+        let hash = workers.try_recv().unwrap();
+        let count = MAX_OUTPUT_BATCHES + MAX_OUTPUT_PER_TURN;
+        let producer = thread::spawn(move || {
+            tauri::async_runtime::block_on(async {
+                emit(handle, ProcessEvent::Output, MAX_OUTPUT_BATCHES)
+                    .await
+                    .unwrap();
+                hash.await;
+                refilled.send(()).unwrap();
+                for i in MAX_OUTPUT_BATCHES + 1..count {
+                    emit(handle, ProcessEvent::Output, i).await.unwrap();
+                }
+            });
+        });
+
+        tasks.try_recv().unwrap()();
+        let mut first_turn = received.try_iter();
+        assert_eq!(first_turn.next(), Some(Some(0)));
+        assert_eq!(first_turn.next(), Some(Some(1)));
+        assert_eq!(first_turn.next(), Some(None));
+        assert!(first_turn.eq((2..MAX_OUTPUT_PER_TURN).map(Some)));
+        producer.join().unwrap();
+        tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+        assert!(received
+            .try_iter()
+            .eq((MAX_OUTPUT_PER_TURN..count).map(Some)));
+    }
+
+    #[tokio::test]
     async fn reliable_actions_remain_ordered_across_drain_turns() {
         let (wake, tasks) = event_queue();
         let queue = Queue::new(wake);
@@ -628,7 +755,7 @@ pub(super) mod tests {
         for index in 0..count {
             let sent = sent.clone();
             queue
-                .push(Box::new(move || sent.send(index).unwrap()))
+                .push(Lane::Control, move || sent.send(index).unwrap())
                 .unwrap();
         }
         for start in (0..count).step_by(MAX_DRAIN_BATCH) {
@@ -672,7 +799,6 @@ pub(super) mod tests {
 
     #[test]
     fn application_commands_reply_and_emit_process_events_on_the_event_thread() {
-        use tauri::Listener;
         static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
             std::sync::OnceLock::new();
         let (wake, tasks) = event_queue();
