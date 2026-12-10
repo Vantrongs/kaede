@@ -1,18 +1,17 @@
-import type { SafeEvent } from "ark-of-atrahasis";
+import type { SafeEvent, SafeStyle, TreeOperations } from "ark-of-atrahasis";
 
+import { failUI } from "./ui-error.ts";
 import type { Primitive, UIOp } from "./ui-protocol.ts";
-import type { WorkerRoots } from "./ui-roots.ts";
 
 export type Handler = (event: SafeEvent) => void;
 export type State = {
   "id"              : number;
   "wrapper"         : object;
-  "alias"?          : string;
-  "hasAliases"?     : boolean;
+  "mount"           : number;
   "parent"?         : State;
   "children"?       : State[];
   "values"?         : Map<string, Primitive>;
-  "styles"?         : Record<string, string>;
+  "style"?          : SafeStyle;
   "valueWriteSeq"?  : number;
   "checkedWriteSeq"?: number;
   "events"?         : Map<number, Handler>;
@@ -27,22 +26,21 @@ export function detach(node: State): void {
   node.parent = undefined;
 }
 export function move(
-  roots: WorkerRoots, queue: (op: UIOp) => void,
+  queue: (op: UIOp) => void,
   kind: "appendChild" | "insertBefore" | "replaceChild",
   node: State,
-  child: State | undefined, reference?: State,
+  child: State, reference?: State,
 ): void {
-  if (!child || (kind !== "appendChild" && !reference)) return;
   if (!("appendChild" in node.wrapper)) throw new TypeError("Invalid tree receiver");
   if (reference && reference.parent !== node) {
-    throw new DOMException("Reference must belong to this parent", "NotFoundError");
+    failUI("DOM_OPERATION_FAILED", "Node." + kind);
   }
   if (child === reference) {
     return;
   }
   for (let ancestor: State | undefined = node; ancestor; ancestor = ancestor.parent) {
     if (ancestor === child) {
-      throw new DOMException("Cyclic UI tree", "HierarchyRequestError");
+      failUI("DOM_OPERATION_FAILED", "Node." + kind);
     }
   }
   detach(child);
@@ -56,11 +54,9 @@ export function move(
     queue([kind, node.id, child.id, reference!.id]);
     if (kind === "replaceChild") {
       reference!.parent = undefined;
-      roots.moved(reference!);
     }
   }
   child.parent = node;
-  roots.moved(child);
 }
 
 export function subtreeText(node: State): string {
@@ -98,4 +94,27 @@ export function findNode(root: State, id: string): object | null {
   }
 
   return null;
+}
+
+export function treeMethods(
+  state: (wrapper: object) => State, queue: (op: UIOp) => void,
+): TreeOperations {
+  return {
+    appendChild(this: object, child: object): void {
+      move(queue, "appendChild", state(this), state(child));
+    },
+    insertBefore(this: object, child: object, reference: object): void {
+      move(queue, "insertBefore", state(this), state(child), state(reference));
+    },
+    replaceChild(this: object, child: object, reference: object): void {
+      move(queue, "replaceChild", state(this), state(child), state(reference));
+    },
+    removeChild(this: object, child: object): void {
+      const node = state(child);
+
+      if (node.parent !== state(this)) failUI("DOM_OPERATION_FAILED", "Node.removeChild");
+      detach(node);
+      queue(["removeChild", state(this).id, node.id]);
+    },
+  };
 }

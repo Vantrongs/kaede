@@ -42,3 +42,45 @@ test("built Worker matches Ark factories and disposes listeners", async () => {
     harness.close();
   }
 }, 20_000);
+
+test("iframe CSP and Ark enforce the active GET scopes in Chromium", async () => {
+  const hits: string[] = [];
+  const pixel = Uint8Array.fromBase64(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC" +
+    "AAAAC0lEQVR42mP8/x8AAwMCAO+aLFkAAAAASUVORK5CYII=",
+  );
+  const server = Bun.serve({
+    "hostname": "127.0.0.1", "port": 0,
+    fetch(request) {
+      hits.push(request.method + " " + new URL(request.url).pathname);
+
+      return new Response(pixel, {
+        "headers": { "Content-Type": "image/png", "Cache-Control": "no-store" },
+      });
+    },
+  });
+
+  try {
+    const harness = await browserHarness();
+
+    try {
+      for (const mode of ["ses", "worker"]) {
+        for (const setting of ["none", "get", "post", "dynamic-before", "dynamic-after"]) {
+          hits.length = 0;
+          const arguments_ = [mode, setting, server.url.origin].map(value => JSON.stringify(value))
+            .join(",");
+          const source = await harness.view.evaluate(`cspContract(${arguments_})`);
+          const allowed = setting === "get" || setting === "dynamic-before";
+          const scope = server.url.origin + "/allowed";
+
+          expect(source).toBe(allowed ? scope + " " + scope + "/" : "'none'");
+          expect(hits).toEqual(allowed ? ["GET /allowed/pixel.png"] : []);
+        }
+      }
+    } finally {
+      harness.close();
+    }
+  } finally {
+    server.stop(true);
+  }
+}, 15_000);

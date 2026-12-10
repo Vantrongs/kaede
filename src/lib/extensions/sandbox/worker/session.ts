@@ -1,6 +1,7 @@
 import { throwIfAborted } from "../abort.ts";
 import type { Lifecycle } from "../lifecycle-hooks.ts";
 import type { FromWorker, Reply, Request, ToWorker } from "./protocol.ts";
+import { workerErrorMessage } from "./ui-error.ts";
 
 const lifecycleTimeoutMs = 10_000;
 
@@ -56,7 +57,7 @@ export class WorkerSession {
           }
         }
       } catch (error) {
-        this.dispose(new Error(String(error)));
+        this.dispose(new Error(workerErrorMessage(error)));
       }
     }, options);
   }
@@ -94,7 +95,7 @@ export class WorkerSession {
       try {
         this.worker.postMessage(message);
       } catch (error) {
-        this.dispose(new Error(String(error)));
+        this.dispose(new Error(workerErrorMessage(error)));
       }
     });
   }
@@ -132,7 +133,7 @@ export class WorkerSession {
     } catch (error) {
       if (!signal.aborted && message.kind === "request") {
         const { ticket } = message;
-        const reply: ToWorker = { "kind": "reject", ticket, "error": String(error) };
+        const reply: ToWorker = { "kind": "reject", ticket, "error": workerErrorMessage(error) };
 
         this.worker.postMessage(reply);
       }

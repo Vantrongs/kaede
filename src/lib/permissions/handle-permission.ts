@@ -44,6 +44,8 @@ export function handlePermission(
     case "internet": {
       const scope = { id, "scope": parsed.scope, "argument": parsed.url };
 
+      if (parsed.scope === "http-get") ui?.grantInternetScope(parsed.url);
+
       return handleInternetPermission(scope, signal);
     }
   }

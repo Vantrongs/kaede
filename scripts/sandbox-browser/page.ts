@@ -2,6 +2,7 @@ import "ses";
 
 import { createSafeDocument } from "ark-of-atrahasis";
 
+import { cspContract } from "./csp-contract.ts";
 import { abandonedFetchContract, fetchContract } from "./fetch-contract.ts";
 import { formEventContract } from "./form-events.ts";
 import { artifact, type Hooks, launcherContract, runSandbox, sandbox } from "./launcher.ts";
@@ -40,11 +41,11 @@ const sandboxWorkload = (count: number): string => `(() => {
         const row = rows[i * 20];
         row.setText("updated");
         row.setData("index", String(i));
-        row.style.color = "red";
+        row.style.set("color", "red");
       }
       container.setData("phase", "updated");
     },
-    afterDisable() { container.remove(); }
+    afterDisable() { container.dispose(); }
   };
 })()`;
 
@@ -211,7 +212,10 @@ async function measure(mode: string, cycle: boolean): Promise<Record<string, num
 }
 
 async function contract(): Promise<boolean> {
-  const gui = createSafeDocument("launcher");
+  const fixture = document.createElement("div");
+
+  document.body.append(fixture);
+  const gui = createSafeDocument(fixture, { "allowStylesheet": true });
   const surface = Object.entries(gui).filter(([name]) => name.startsWith("create"))
     .map(
       ([name, factory]) => {
@@ -220,15 +224,18 @@ async function contract(): Promise<boolean> {
         const wrapper = factory(argument);
         const keys = Object.keys(wrapper).sort();
 
-        wrapper.remove();
+        wrapper.dispose();
 
         return { name, argument, keys };
       },
     );
+
+  gui.dispose();
+  fixture.remove();
   const code = `(() => {
     const gui = scopedThis["ui::interactivity"]("app");
     const factories = ${JSON.stringify(surface)};
-    if (Object.keys(gui).length !== factories.length + 1) throw Error("Factory count");
+    if (Object.keys(gui).length !== factories.length + 5) throw Error("Factory count");
     for (const { name, argument, keys } of factories) {
       const node = gui[name](argument);
       const actual = new Set();
@@ -236,16 +243,16 @@ async function contract(): Promise<boolean> {
         for (const key of Object.getOwnPropertyNames(proto)) actual.add(key);
       }
       if ([...actual].sort().join() !== keys.join()) throw Error("Ark surface: " + name);
-      node.remove();
+      node.dispose();
     }
     const parent = gui.createSection();
     const button = gui.createButton();
     parent.appendChild(button);
     gui.getElement("app").appendChild(parent);
     button.addEventListener("click", event => {
-      try { event.preventDefault(); } catch (error) { button.setText(error.message); }
+      button.setText(String(event.preventDefault()));
     }, { preventDefault: true, stopPropagation: true });
-    return { afterDisable() { parent.remove(); } };
+    return { afterDisable() { parent.detach(); } };
   })()`;
   const api = await sandbox("worker", code);
 
@@ -262,7 +269,7 @@ async function contract(): Promise<boolean> {
 
     button.dispatchEvent(event);
     await paint();
-    if (!event.defaultPrevented || bubbled || !button.textContent?.includes("declarative")) {
+    if (!event.defaultPrevented || bubbled || button.textContent !== "false") {
       throw new Error("Worker cancellation contract");
     }
     await api.afterDisable();
@@ -277,7 +284,7 @@ async function contract(): Promise<boolean> {
 }
 
 Object.assign(window, {
-  abandonedFetchContract,
+  cspContract, abandonedFetchContract,
   fetchContract, rootContract, formEventContract, measure, contract, launcherContract,
   lifecycleContract,
 });

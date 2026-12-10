@@ -41,6 +41,7 @@ export const log = {
    * Actual logging methods
    */
   "debug": ((): void => {}) as LogMethodType,
+  "trace": (prefix: string, ...input: string[]): void => invokeLog(1, input.join(" "), prefix),
   "info" : (prefix: string, ...input: string[]): void => {
     invokeLog(3, input.join(" "), prefix);
   },

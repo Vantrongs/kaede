@@ -1,42 +1,40 @@
 import type { State } from "./ui-tree.ts";
 
 export class WorkerRoots {
-  private frame: State = { "id": 0, "wrapper": {}, "children": [] };
+  private frame: State = { "id": 0, "mount": 0, "wrapper": {} };
+  private mounts = new Map<string, State>;
   private aliases = new Map<string, State>;
 
-  open(alias: string, create: () => State): State {
+  mount(alias: string, create: () => State): State {
+    const existing = this.mounts.get(alias);
+
+    if (existing) return existing;
+    const mount = create();
+
+    mount.parent = this.frame;
+    this.mounts.set(alias, mount);
+
+    return mount;
+  }
+
+  open(alias: string, mount: State, create: () => State): State {
     const current = this.aliases.get(alias);
 
-    if (current) return current;
+    if (current && this.connected(current)) return current;
     const root = create();
 
-    root.alias = alias;
-    root.hasAliases = true;
-    root.parent = this.frame;
-    this.frame.children!.push(root);
+    root.parent = mount;
+    (mount.children ??= []).push(root);
     this.aliases.set(alias, root);
 
     return root;
   }
 
-  moved(node: State): void {
-    if (!node.hasAliases) return;
+  connected(node: State): boolean {
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (parent === this.frame) return;
-      parent.hasAliases = true;
+      if (parent === this.frame) return true;
     }
 
-    const detached = [node];
-
-    while (detached.length > 0) {
-      const entry = detached.pop()!;
-
-      if (entry.alias !== undefined && this.aliases.get(entry.alias)?.id === entry.id) {
-        this.aliases.delete(entry.alias);
-      }
-      for (const child of entry.children ?? []) {
-        if (child.hasAliases) detached.push(child);
-      }
-    }
+    return false;
   }
 }

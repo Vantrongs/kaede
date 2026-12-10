@@ -1,4 +1,4 @@
-import type { CheckedValues, TargetSnapshot } from "./ui-protocol.ts";
+import type { CheckedValues } from "./ui-protocol.ts";
 
 function input(element: Element): HTMLInputElement | undefined {
   if (element.localName === "input") return element as HTMLInputElement;
@@ -6,12 +6,16 @@ function input(element: Element): HTMLInputElement | undefined {
 
 export class FormControls {
   private handles = new WeakMap<Element, number>;
+  private inputs = new Map<number, HTMLInputElement>;
   private radioBranches = new WeakSet<Node>;
   private affected = new Set<string>;
   private groups = new Map<string, Set<HTMLInputElement>>;
 
   register(element: Element, id: number): void {
-    if ("value" in element) this.handles.set(element, id);
+    if (element.localName === "input") {
+      this.handles.set(element, id);
+      this.inputs.set(id, element as HTMLInputElement);
+    }
   }
 
   group(element: Element, add: boolean): void {
@@ -65,17 +69,14 @@ export class FormControls {
     return values;
   }
 
-  forget(element: Element): void {
-    this.group(element, false);
-    this.handles.delete(element);
-  }
+  forget(id: number): void {
+    const element = this.inputs.get(id);
 
-  target(element: Element): TargetSnapshot {
-    return {
-      "id"   : element.id ?? "",
-      "value": "value" in element ? element.value : undefined,
-      "node" : this.handles.get(element),
-    };
+    if (element) {
+      this.group(element, false);
+      this.inputs.delete(id);
+      this.handles.delete(element);
+    }
   }
 
   checked(element: Element): CheckedValues | undefined {

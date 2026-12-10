@@ -1,25 +1,37 @@
 /// <reference lib="es2021.weakref" />
-import { isAttrKeySafe, type SafeDocument, validateFactory, validStyle } from "ark-of-atrahasis";
+import type { SafeDocument } from "ark-of-atrahasis";
+import { createURLPolicy } from "ark-of-atrahasis/policies";
+import {
+  FACTORY_TAGS, isAttrKeySafe, PUBLIC_EVENT_CATALOG,
+  requireString, validateFactory, VOID_TAGS,
+} from "ark-of-atrahasis/validators";
 
+import { buildExtensionURLPolicy } from "../ui-policy.ts";
 import { restrictUI } from "../ui-scope.ts";
 import type { ToWorker } from "./protocol.ts";
-import { workerEvents } from "./ui-event.ts";
+import { failUI } from "./ui-error.ts";
+import { listenerOptions, workerEvents } from "./ui-event.ts";
 import { Factories, Methods } from "./ui-methods.ts";
 import type { CheckedValues, EventOptions, Factory, Primitive, UIOp } from "./ui-protocol.ts";
 import { WorkerRoots } from "./ui-roots.ts";
-import { setterConversion } from "./ui-setters.ts";
-import { detach, findNode, type Handler, move, type State, subtreeText } from "./ui-tree.ts";
+import { setterValue } from "./ui-setters.ts";
+import { workerStyle } from "./ui-style.ts";
+import { detach, findNode, type Handler, type State, subtreeText, treeMethods } from "./ui-tree.ts";
 
 type Kind = keyof typeof Methods;
-const events = new Map(Object.values(Methods)
-  .flatMap(methods => methods.split(" "))
-  .filter(method => method.startsWith("on"))
-  .map(method => [method.slice(2).toLowerCase(), method]));
+const events = new Map<string, string>(Object.entries(PUBLIC_EVENT_CATALOG).map(
+  ([method, event]) => [event.type, method],
+));
+const voidKinds = new Set<Kind>(Object.entries(FACTORY_TAGS)
+  .filter(([, tag]) => (VOID_TAGS as readonly string[]).includes(tag))
+  .map(([name]) => Factories[name as Factory]));
+
 
 type Client = {
   flush(): void;
+  setInternetScopes(scopes: string[]): void;
   checked(values: CheckedValues, ackSeq: number): void;
-  document(interactive: boolean, alias: string): SafeDocument;
+  document(interactive: boolean, alias: string): Omit<SafeDocument, "dispose">;
   event(event: Extract<ToWorker, { "kind": "event" }>): unknown;
 };
 
@@ -27,7 +39,8 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
   let sequence = 0;
   let nextBatch = 1;
   let ops: UIOp[] = [];
-  const states = new WeakMap<object, State>;
+  let urls = createURLPolicy();
+  const states = new WeakMap<object, State | null>;
   const liveListeners = new Map<number, WeakRef<State>>;
   const orphaned = new FinalizationRegistry<number>(id => {
     liveListeners.delete(id);
@@ -45,9 +58,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     }
   }
   function queue(op: UIOp): number {
-    if (ops.length === 0) {
-      queueMicrotask(flush);
-    }
+    if (ops.length === 0) queueMicrotask(flush);
     ops.push(op);
 
     return nextBatch;
@@ -55,41 +66,49 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
   function state(wrapper: object): State {
     const entry = states.get(wrapper);
 
-    if (!entry) {
-      throw new Error("Invalid or removed UI node");
-    }
+    if (entry === null) failUI("NODE_DISPOSED", "node");
+    if (!entry) failUI("CROSS_OWNER_NODE", "child");
 
     return entry;
   }
-  function release(root: State): void {
+  function invalidate(root: State): void {
     detach(root);
-    roots.moved(root);
-    queue(["remove", root.id]);
-    orphaned.unregister(root.wrapper);
-    states.delete(root.wrapper);
-    liveListeners.delete(root.id);
-    root.events?.clear();
-    for (const child of root.children ?? []) child.parent = undefined;
-    root.children = undefined;
+    const stack = [root];
+
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+
+      orphaned.unregister(node.wrapper);
+      states.set(node.wrapper, null);
+      liveListeners.delete(node.id);
+      queue(["release", node.id]);
+      for (const child of node.children ?? []) stack.push(child);
+      node.events?.clear();
+      node.parent = node.children = undefined;
+    }
   }
-  function create(kind: Kind): State {
+  function create(kind: Kind, mount: number): State {
     const wrapper = Object.freeze(Object.create(prototypes.get(kind)!)) as object;
-    const node = { "id": ++sequence, wrapper };
+    const node = { "id": ++sequence, wrapper, mount };
 
     states.set(wrapper, node);
     orphaned.register(wrapper, node.id, wrapper);
 
     return node;
   }
-  function factory(name: Factory, arguments_: Primitive[]): object {
-    validateFactory(name, arguments_[0]);
-    const kind = name === "createList" && arguments_[0] === "description"
+  function factory(mount: number, name: Factory, argument?: Primitive): object {
+    validateFactory(name, argument);
+    const kind = name === "createList" && argument === "description"
       ? "SafeDescriptionListElement" : Factories[name];
-    const node = create(kind);
+    const node = create(kind, mount);
+    const takesArgument = !(name in FACTORY_TAGS) && name !== "createStyle";
 
-    queue(["create", node.id, name, arguments_]);
-    if ("setValue" in node.wrapper || name === "createData" || name === "createOutput" ||
-      name === "createListItem") liveListeners.set(node.id, new WeakRef(node));
+    const arguments_ = takesArgument && argument !== undefined ? [argument] : [];
+
+    queue(["create", node.id, mount, name, arguments_]);
+    if (name === "createTextNode" && argument) node.values = new Map([["Text", argument]]);
+    if ("getValue" in node.wrapper) liveListeners.set(node.id, new WeakRef(node));
+    if (name === "createInput") queue(["listen", node.id, "onClick", -1, {}]);
     if (name === "createInput" || name === "createSelect" || name === "createTextarea") {
       queue(["listen", node.id, name === "createSelect" ? "onChange" : "onInput", 0, {}]);
     }
@@ -102,165 +121,167 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     const node = state(wrapper);
     const id = ++sequence;
 
+    if (typeof handler !== "function") failUI("INVALID_ARGUMENT", "handler");
+    const actions = listenerOptions(options);
+
     (node.events ??= new Map).set(id, handler);
     liveListeners.set(node.id, new WeakRef(node));
-    queue(["listen", node.id, method, id, {
-      "preventDefault"          : !!options.preventDefault,
-      "stopPropagation"         : !!options.stopPropagation,
-      "stopImmediatePropagation": !!options.stopImmediatePropagation,
-    }]);
+    queue(["listen", node.id, method, id, actions]);
 
     return (): void => {
-      if (node.events?.delete(id)) {
-        queue(["unlisten", node.id, id]);
-      }
+      if (node.events?.delete(id)) queue(["unlisten", node.id, id]);
     };
   }
-  const base = Object.assign(Object.create(null), {
-    appendChild(this: object, child: object) {
-      move(roots, queue, "appendChild", state(this), states.get(child));
-    },
-    insertBefore(this: object, child: object, reference: object) {
-      move(roots, queue, "insertBefore", state(this), states.get(child), states.get(reference));
-    },
-    replaceChild(this: object, child: object, reference: object) {
-      move(roots, queue, "replaceChild", state(this), states.get(child), states.get(reference));
-    },
-    removeChild(this: object, child: object) {
-      const node = states.get(child);
+  const life = Object.assign(Object.create(null), {
+    dispose(this: object) {
+      const node = states.get(this);
 
-      if (!node) return;
-      if (node.parent !== state(this)) {
-        throw new DOMException("Node is not a child", "NotFoundError");
+      if (node) {
+        queue(["dispose", node.id]);
+        invalidate(node);
       }
-      detach(node);
-      roots.moved(node);
-      queue(["removeChild", state(this).id, node.id]);
-    },
-    remove(this: object) {
-      release(state(this));
-    },
-    addEventListener(
-      this: Record<string, unknown>, event: string, function_: Handler, options: EventOptions,
-    ) {
-      const method = events.get(event);
-
-      if (!method || !(method in this)) {
-        throw new Error("Unsupported event");
-      }
-
-      return listen(this, method, function_, options);
     },
   });
 
+  function detachNode(this: object): void {
+    const node = state(this);
+
+    detach(node);
+    queue(["detach", node.id]);
+  }
+  const base = Object.assign(Object.create(life), {
+    "detach": detachNode,
+    focus(this: object) {
+      state(this);
+      failUI("POLICY_DENIED", "focus");
+    },
+    blur(this: object) {
+      queue(["blur", state(this).id]);
+    },
+    addEventListener(this: object, type: string, handler: Handler, options?: EventOptions) {
+      const method = events.get(type);
+
+      if (!method) failUI("UNSUPPORTED_EVENT", "addEventListener");
+
+      return listen(this, method, handler, options);
+    },
+  });
+
+  for (const method of events.values()) {
+    base[method] = function (this: object, handler: Handler, options?: EventOptions): () => void {
+      return listen(this, method, handler, options);
+    };
+  }
   Object.defineProperty(base, "style", {
     get(this: object) {
-      const node = state(this);
-
-      return node.styles ??= new Proxy(Object.create(null), {
-        set(target, key, value): boolean {
-          if (typeof key !== "string") {
-            return false;
-          }
-          const text = String(value ?? "");
-
-          if (!validStyle(key, text)) return false;
-
-          target[key] = text;
-          queue(["style", state(node.wrapper).id, key, text]);
-
-          return true;
-        },
-      });
+      return workerStyle(() => state(this), queue);
     },
   });
-  for (const [kind, methods] of Object.entries(Methods)) {
-    const proto = kind === "SafeElement" ? base : Object.create(
-      kind === "SafeTextNode" || kind === "SafeStyleSheet" ? null : base,
-    );
+  const tree = treeMethods(state, queue);
+  const container = Object.assign(Object.create(base), tree);
 
-    proto.remove = base.remove;
-    for (const method of methods.split(" ")) {
+  for (const [kind, methods] of Object.entries(Methods)) {
+    let proto;
+
+    switch (kind) {
+      case "SafeContainerElement": {
+        proto = container;
+        break;
+      }
+      case "SafeElement": {
+        proto = base;
+        break;
+      }
+      case "SafeTextNode": {
+        proto = Object.assign(Object.create(life), { "detach": detachNode });
+        break;
+      }
+      case "SafeStyleSheet": {
+        proto = Object.create(life);
+        break;
+      }
+      default: { proto = Object.create(voidKinds.has(kind as Kind) ? base : container); }
+    }
+
+    for (const method of methods.split(" ").filter(Boolean)) {
       const property = method.slice(3);
       const attribute = property === "Data" || property === "Aria";
-      const convert = setterConversion(kind as Kind, property);
 
       proto[method] = function (this: object, ...arguments_: Primitive[]): unknown {
         const node = state(this);
 
-        if (method.startsWith("on")) {
-          const handler = arguments_[0] as unknown as Handler;
-
-          return listen(this, method, handler, arguments_[1] as EventOptions);
-        }
         if (method.startsWith("create")) {
-          const child = factory(method === "createItem" ? "createListItem" : method as Factory, []);
+          const name = method === "createItem" ? "createListItem" : method as Factory;
 
-          move(roots, queue, "appendChild", node, state(child));
-
-          return child;
+          return factory(node.mount, name);
         }
         const name = arguments_[0];
 
-        if (attribute && (typeof name !== "string" || !isAttrKeySafe(name))) return;
+        if (attribute && !isAttrKeySafe(name)) failUI("INVALID_ARGUMENT", property);
         const key = attribute ? property + "/" + name : property;
 
         if (method.startsWith("get")) {
-          if (property === "Text" && node.children?.length) {
-            return subtreeText(node);
-          }
+          if (property === "Text" && node.children?.length) return subtreeText(node);
 
           const initial = attribute ? undefined : (property === "Checked" ? false : "");
 
           return node.values?.get(key) ?? initial;
         }
-        const value = convert(arguments_[attribute ? 1 : 0]);
+        const value = setterValue(kind as Kind, property, arguments_[attribute ? 1 : 0], urls);
 
-        if (value === undefined) return;
-        if (property === "Text") {
-          while (node.children?.length) {
-            const child = node.children.pop()!;
+        queue(["set", node.id, method, attribute ? [name, value] : [value]]);
+        if (property === "Text" || (kind === "SafeOutputElement" && property === "Value")) {
+          const children = node.children;
 
-            child.parent = undefined;
-            roots.moved(child);
-          }
+          node.children = undefined;
+          for (const child of children ?? []) invalidate(child);
         }
         if (["Text", "Checked", "Value", "Class", "Id", "Data", "Aria", "CSS"].includes(property)) {
           (node.values ??= new Map).set(key, value);
           if (property === "Value") node.valueWriteSeq = nextBatch;
           if (property === "Checked") node.checkedWriteSeq = nextBatch;
         }
-        queue(["set", node.id, method, attribute ? [name, value] : [value]]);
       };
     }
     prototypes.set(kind as Kind, proto);
   }
-  for (const proto of prototypes.values()) {
-    harden(proto);
-  }
+  for (const proto of prototypes.values()) harden(proto);
 
   return {
-    flush, ...workerEvents(liveListeners, queue),
-    document(interactive: boolean, alias: string): SafeDocument {
-      if (typeof alias !== "string") {
-        throw new TypeError("Expected root ID");
-      }
-      const root = roots.open(alias, () => {
-        const node = create("SafeElement");
+    flush, ...workerEvents(liveListeners),
+    setInternetScopes(scopes): void {
+      urls = createURLPolicy(buildExtensionURLPolicy(scopes));
+    },
+    document(interactive, alias): Omit<SafeDocument, "dispose"> {
+      requireString(alias);
+      const mount = roots.mount(alias, () => create("SafeContainerElement", 0));
+      const root = roots.open(alias, mount, () => {
+        const node = create("SafeContainerElement", mount.id);
 
         (node.values ??= new Map).set("Id", alias);
-        queue(["root", node.id, alias]);
+        queue(["root", node.id, alias, mount.id]);
 
         return node;
       });
       const gui = Object.create(null);
 
-      for (const name of Object.keys(Factories) as Factory[]) {
-        gui[name] = (...arguments_: Primitive[]): object => factory(name, arguments_);
+      for (const [method, operation] of Object.entries(tree)) {
+        gui[method] = operation.bind(mount.wrapper);
       }
-      gui.getElement = (id: string): object | null => findNode(root, id);
+      for (const name of Object.keys(Factories) as Factory[]) {
+        gui[name] = (argument?: Primitive): object => factory(mount.id, name, argument);
+      }
+      gui.getElement = (id: string): object | null => {
+        requireString(id);
+        if (!id) return null;
+        if (id === alias && root.values?.get("Id") === id && roots.connected(root)) {
+          return root.wrapper;
+        }
 
-      return restrictUI(gui, interactive) as SafeDocument;
+        return findNode(mount, id);
+      };
+
+      return restrictUI(gui, interactive) as Omit<SafeDocument, "dispose">;
     },
   };
 }

@@ -32,7 +32,15 @@ export function handleUIPermission({
   "scope": "basic" | "interactivity";
 }): unknown {
   return (elementId: string): unknown => {
-    const gui: SafeDocument = ui ? ui.document(elementId) : createSafeDocument(elementId);
+    let gui: SafeDocument;
+
+    if (ui) gui = ui.document(elementId);
+    else {
+      const mount = document.getElementById(elementId);
+
+      if (!mount) throw new Error("Extension UI mount unavailable");
+      gui = createSafeDocument(mount, { "allowStylesheet": true });
+    }
 
     log.info(__PRE_BUNDLED_FILENAME__, `Created a safe DOM for '${id}' with '#${elementId}'`);
 

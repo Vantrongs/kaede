@@ -8,8 +8,10 @@ import type { ExtensionType } from "@/types/extensions/extension.type.ts";
 
 import { throwIfAborted } from "./abort.ts";
 import type { Lifecycle } from "./lifecycle-hooks.ts";
+import { httpGetScopes } from "./ui-policy.ts";
 import { ExtensionUI } from "./ui-root.ts";
 import { createSandboxWorker, supportsWorkerSandbox } from "./worker/availability.ts";
+import type { ToWorker } from "./worker/protocol.ts";
 import { WorkerSession } from "./worker/session.ts";
 import { WorkerUIHost } from "./worker/ui-host.ts";
 
@@ -34,6 +36,8 @@ export async function runInWorker(
   };
   const worker = createSandboxWorker();
   const roots = new ExtensionUI(id, lifetime.signal);
+
+  roots.setInternetScopes(httpGetScopes(grants));
   const ui = new WorkerUIHost(roots, grants, event => worker.postMessage(event));
   let nextBody = 0;
   const bodies = new Map<number, Awaited<ReturnType<typeof fetchForExtension>>>;
@@ -46,6 +50,13 @@ export async function runInWorker(
           if (raw) {
             grants.add(raw);
           }
+        }
+
+        if (httpGetScopes(approved).length > 0) {
+          const scopes = httpGetScopes(grants);
+
+          roots.setInternetScopes(scopes);
+          worker.postMessage({ "kind": "internet-scopes", scopes } satisfies ToWorker);
         }
 
         return approved;
@@ -107,7 +118,7 @@ export async function runInWorker(
     const { level, messages } = message;
 
     requireGrant("log::write");
-    log[level](id, ...messages);
+    writeWorkerLog(level, id, messages);
   }, (ops, seq) => ui.commit(ops, seq));
 
   lifetime.signal.addEventListener("abort", () => session.dispose(), { "once": true });
@@ -124,4 +135,19 @@ export async function runInWorker(
     "disable"     : (): Promise<void> => session.lifecycle("disable"),
     "afterDisable": (): Promise<void> => session.lifecycle("afterDisable"),
   };
+}
+
+export function writeWorkerLog(level: unknown, id: string, messages: string[]): void {
+  switch (level) {
+    case "trace":
+    case "debug":
+    case "info":
+    case "warn":
+    case "error": {
+      log[level](id, ...messages);
+
+      return;
+    }
+    default: { throw new TypeError("Invalid Worker log level"); }
+  }
 }

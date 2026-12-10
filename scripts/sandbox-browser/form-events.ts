@@ -9,20 +9,17 @@ export async function formEventContract(): Promise<boolean> {
     parent.appendChild(child);
     root.appendChild(parent);
     child.onClick(event => {
-      event.target.value = "child";
+      if (!Object.isFrozen(event.target)) throw Error("Mutable target snapshot");
+      child.setValue("child");
       parent.setValue("child-bubbled");
       box.setChecked(true);
     });
     parent.onClick(event => {
-      if (event.target.value !== "child" || event.currentTarget.value !== "child-bubbled" ||
-        child.getValue() !== "child") {
-        throw Error("Earlier target write lost during bubbling");
+      if (event.kind !== "mouse" || event.target.value !== "" || child.getValue() !== "child") {
+        throw Error("Dispatch snapshot or queued child value lost during bubbling");
       }
-      event.target.value = 17;
-      event.currentTarget.value = "parent";
-      if (event.target.value !== "17" || event.currentTarget.value !== "parent") {
-        throw Error("Event value readback");
-      }
+      child.setValue("17");
+      parent.setValue("parent");
     });
     const radios = [1, 2].map(() => {
       const radio = gui.createInput();

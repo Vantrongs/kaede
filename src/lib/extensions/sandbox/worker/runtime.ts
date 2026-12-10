@@ -5,10 +5,12 @@ import { parsePermission } from "@/lib/permissions/parse-permission.ts";
 import { buildSafeResponse } from "@/lib/permissions/safe-response.ts";
 
 import { lifecycleHooks, type SandboxHooks } from "../lifecycle-hooks.ts";
+import { httpGetScopes } from "../ui-policy.ts";
 import type {
   FetchResult, FromWorker, Level, Reply, Request, ToWorker,
 } from "./protocol.ts";
 import { createUIClient } from "./ui-client.ts";
+import { workerErrorMessage } from "./ui-error.ts";
 
 const channel = self as unknown as {
   "postMessage": (message: FromWorker, transfer?: Transferable[]) => void;
@@ -22,14 +24,6 @@ type Pending = { "resolve": (value: Reply) => void; "reject": (error: Error) => 
 const pending = new Map<number, Pending>;
 let sequence = 0;
 let hooks: SandboxHooks;
-
-function errorMessage(error: unknown): string {
-  try {
-    return String(error);
-  } catch {
-    return "Plugin threw an unprintable value";
-  }
-}
 
 function request(input: Request, transfer?: Transferable[]): Promise<Reply> {
   return new Promise((resolve, reject) => {
@@ -62,7 +56,9 @@ function capability(raw: string): unknown {
       };
 
       return {
-        "debug": bind("debug"), "info": bind("info"), "warn": bind("warn"), "error": bind("error"),
+        "trace": bind("trace"),
+        "debug": bind("debug"), "info" : bind("info"),
+        "warn" : bind("warn"), "error": bind("error"),
       };
     }
     case "internet": {
@@ -111,7 +107,7 @@ channel.addEventListener("message", async ({ data }) => {
         try {
           await ui.event(data);
         } catch (error) {
-          channel.postMessage({ "kind": "event-error", "error": errorMessage(error) });
+          channel.postMessage({ "kind": "event-error", "error": workerErrorMessage(error) });
         }
 
         return;
@@ -129,7 +125,13 @@ channel.addEventListener("message", async ({ data }) => {
 
         return;
       }
+      case "internet-scopes": {
+        ui.setInternetScopes(data.scopes);
+
+        return;
+      }
       case "start": {
+        ui.setInternetScopes(httpGetScopes(data.permissions));
         const scopedThis = Object.fromEntries(data.permissions.map(raw => [raw, capability(raw)]));
         const requestPermissions = async (input: string[]): Promise<unknown[]> => {
           const grants = await request({ "kind": "permissions", input }) as Array<string | false>;
@@ -151,6 +153,6 @@ channel.addEventListener("message", async ({ data }) => {
     ui.flush();
     channel.postMessage({ "kind": "done" });
   } catch (error) {
-    channel.postMessage({ "kind": "failure", "error": errorMessage(error) });
+    channel.postMessage({ "kind": "failure", "error": workerErrorMessage(error) });
   }
 });

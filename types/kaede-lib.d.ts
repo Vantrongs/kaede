@@ -2163,6 +2163,7 @@ declare const _default$25: {
 		"__debug-defined": (prefix: string, ...input: string[]) => void;
 		"__debug-undefined": (...input: string[]) => void;
 		debug: (...input: string[]) => void;
+		trace: (prefix: string, ...input: string[]) => void;
 		info: (prefix: string, ...input: string[]) => void;
 		warn: (prefix: string, ...input: string[]) => void;
 		error: (prefix: string, ...input: string[]) => void;
@@ -2206,51 +2207,298 @@ declare function concurrentlyDownload({ concurrency, entries, statuses, label, c
 declare const _default$26: {
 	readonly concurrentlyDownload: typeof concurrentlyDownload;
 };
-export interface SafeEvent {
-	type: string;
-	ctrlKey: boolean;
-	altKey: boolean;
-	shiftKey: boolean;
-	metaKey: boolean;
-	target: {
-		id: string;
-		value: unknown;
-	};
-	currentTarget: {
-		id: string;
-		value: unknown;
-	};
-	preventDefault(): void;
-	stopPropagation(): void;
-	stopImmediatePropagation(): void;
+declare const sinks: readonly [
+	"anchor.href",
+	"image.src",
+	"video.src",
+	"video.poster",
+	"audio.src",
+	"source.src",
+	"track.src"
+];
+export type URLSink = (typeof sinks)[number];
+export type URLProtocol = "https:" | "http:";
+export interface URLSinkPolicy {
+	readonly allowedOrigins?: readonly string[] | undefined;
+	readonly allowedScopes?: readonly string[] | undefined;
+	readonly allowedProtocols?: readonly URLProtocol[] | undefined;
+	readonly allowCredentials?: boolean | undefined;
+	readonly allowQuery?: boolean | undefined;
+	readonly allowFragment?: boolean | undefined;
+	readonly maxLength?: number | undefined;
 }
-export type SafeStyle = Record<string, string>;
-export type EventHandler = (event: SafeEvent) => void;
+export interface SafeURLPolicy {
+	readonly baseURL?: string | undefined;
+	readonly sinks: Readonly<Partial<Record<URLSink, URLSinkPolicy | undefined>>>;
+}
+declare const ALLOWED_INPUT_TYPES: readonly [
+	"text",
+	"number",
+	"email",
+	"tel",
+	"url",
+	"search",
+	"date",
+	"time",
+	"datetime-local",
+	"month",
+	"week",
+	"range",
+	"color",
+	"checkbox",
+	"radio"
+];
+declare const FORMATTING_TAGS: readonly [
+	"strong",
+	"em",
+	"small",
+	"b",
+	"i",
+	"u",
+	"code",
+	"kbd",
+	"samp",
+	"var",
+	"sub",
+	"sup",
+	"mark",
+	"abbr",
+	"cite"
+];
+declare const LIST_TYPES: readonly [
+	"ordered",
+	"unordered",
+	"description"
+];
+declare const PUBLIC_EVENT_CATALOG: Readonly<{
+	onClick: Readonly<{
+		type: "click";
+		kind: "mouse";
+	}>;
+	onDblClick: Readonly<{
+		type: "dblclick";
+		kind: "mouse";
+	}>;
+	onMouseDown: Readonly<{
+		type: "mousedown";
+		kind: "mouse";
+	}>;
+	onMouseUp: Readonly<{
+		type: "mouseup";
+		kind: "mouse";
+	}>;
+	onMouseEnter: Readonly<{
+		type: "mouseenter";
+		kind: "mouse";
+	}>;
+	onMouseLeave: Readonly<{
+		type: "mouseleave";
+		kind: "mouse";
+	}>;
+	onMouseMove: Readonly<{
+		type: "mousemove";
+		kind: "mouse";
+	}>;
+	onPointerDown: Readonly<{
+		type: "pointerdown";
+		kind: "pointer";
+	}>;
+	onPointerUp: Readonly<{
+		type: "pointerup";
+		kind: "pointer";
+	}>;
+	onPointerMove: Readonly<{
+		type: "pointermove";
+		kind: "pointer";
+	}>;
+	onContextMenu: Readonly<{
+		type: "contextmenu";
+		kind: "mouse";
+	}>;
+	onKeyDown: Readonly<{
+		type: "keydown";
+		kind: "keyboard";
+	}>;
+	onKeyUp: Readonly<{
+		type: "keyup";
+		kind: "keyboard";
+	}>;
+	onFocus: Readonly<{
+		type: "focus";
+		kind: "focus";
+	}>;
+	onBlur: Readonly<{
+		type: "blur";
+		kind: "focus";
+	}>;
+	onTouchStart: Readonly<{
+		type: "touchstart";
+		kind: "touch";
+	}>;
+	onTouchEnd: Readonly<{
+		type: "touchend";
+		kind: "touch";
+	}>;
+	onTouchMove: Readonly<{
+		type: "touchmove";
+		kind: "touch";
+	}>;
+	onScroll: Readonly<{
+		type: "scroll";
+		kind: "generic";
+	}>;
+	onChange: Readonly<{
+		type: "change";
+		kind: "input";
+	}>;
+	onInput: Readonly<{
+		type: "input";
+		kind: "input";
+	}>;
+}>;
+export interface SafeDomain {
+	setURLPolicy(policy?: SafeURLPolicy): void;
+	mount(root: Element | ShadowRoot): SafeDocument;
+	dispose(): void;
+}
+export interface DeclarativeListenerOptions {
+	preventDefault?: boolean | undefined;
+	stopPropagation?: boolean | undefined;
+	stopImmediatePropagation?: boolean | undefined;
+}
+export type Catalog = typeof PUBLIC_EVENT_CATALOG;
+export type PublicEventType = Catalog[keyof Catalog]["type"];
+export type EventMethods = {
+	readonly [M in keyof Catalog]: (handler: EventHandler<Extract<SafeEvent, {
+		kind: Catalog[M]["kind"];
+	}>>, options?: DeclarativeListenerOptions) => EventCleanup;
+};
+export type SafeEventKind = "generic" | "keyboard" | "mouse" | "pointer" | "touch" | "focus" | "input";
+export interface SafeEventTargetSnapshot {
+	/** Native ID for an active owned target; empty for foreign/terminal targets. */
+	readonly id: string;
+	/** Present only for an active owned branded standard form control. */
+	readonly value?: string;
+	/** Present only for an active owned branded HTMLInputElement. */
+	readonly checked?: boolean;
+}
+export interface SafeEventBase<Kind extends SafeEventKind> extends SafeModifierSnapshot {
+	readonly kind: Kind;
+	readonly type: string;
+	readonly bubbles: boolean;
+	readonly cancelable: boolean;
+	readonly composed: boolean;
+	readonly defaultPrevented: boolean;
+	readonly eventPhase: number;
+	readonly timeStamp: number;
+	readonly target: SafeEventTargetSnapshot;
+	readonly currentTarget: SafeEventTargetSnapshot;
+	/** Returns false once the synchronous handler invocation has ended. */
+	readonly preventDefault: () => boolean;
+	/** Returns false once the synchronous handler invocation has ended. */
+	readonly stopPropagation: () => boolean;
+	/** Returns false once the synchronous handler invocation has ended. */
+	readonly stopImmediatePropagation: () => boolean;
+}
+export interface SafeModifierSnapshot {
+	readonly ctrlKey: boolean;
+	readonly altKey: boolean;
+	readonly shiftKey: boolean;
+	readonly metaKey: boolean;
+}
+export interface SafeGenericEvent extends SafeEventBase<"generic"> {
+}
+export interface SafeKeyboardEvent extends SafeEventBase<"keyboard"> {
+	readonly key: string;
+	readonly code: string;
+	readonly location: number;
+	readonly repeat: boolean;
+	readonly isComposing: boolean;
+}
+export interface MouseFields {
+	readonly screenX: number;
+	readonly screenY: number;
+	readonly clientX: number;
+	readonly clientY: number;
+	readonly pageX: number;
+	readonly pageY: number;
+	readonly offsetX: number;
+	readonly offsetY: number;
+	readonly movementX: number;
+	readonly movementY: number;
+	readonly button: number;
+	readonly buttons: number;
+	readonly relatedTarget: SafeEventTargetSnapshot | null;
+}
+export interface SafeMouseEvent extends SafeEventBase<"mouse">, MouseFields {
+}
+export interface SafePointerEvent extends SafeEventBase<"pointer">, MouseFields {
+	readonly pointerId: number;
+	readonly width: number;
+	readonly height: number;
+	readonly pressure: number;
+	readonly tangentialPressure: number;
+	readonly tiltX: number;
+	readonly tiltY: number;
+	readonly twist: number;
+	readonly pointerType: string;
+	readonly isPrimary: boolean;
+}
+export interface SafeTouchSnapshot {
+	readonly identifier: number;
+	readonly screenX: number;
+	readonly screenY: number;
+	readonly clientX: number;
+	readonly clientY: number;
+	readonly pageX: number;
+	readonly pageY: number;
+	readonly radiusX: number;
+	readonly radiusY: number;
+	readonly rotationAngle: number;
+	readonly force: number;
+	readonly target: SafeEventTargetSnapshot;
+}
+export interface SafeTouchEvent extends SafeEventBase<"touch"> {
+	readonly touches: readonly SafeTouchSnapshot[];
+	readonly targetTouches: readonly SafeTouchSnapshot[];
+	readonly changedTouches: readonly SafeTouchSnapshot[];
+}
+export interface SafeFocusEvent extends SafeEventBase<"focus"> {
+	readonly relatedTarget: SafeEventTargetSnapshot | null;
+}
+export interface SafeInputEvent extends SafeEventBase<"input"> {
+	readonly data: string | null;
+	readonly inputType: string;
+	readonly isComposing: boolean;
+}
+export type SafeEvent = SafeGenericEvent | SafeKeyboardEvent | SafeMouseEvent | SafePointerEvent | SafeTouchEvent | SafeFocusEvent | SafeInputEvent;
+export interface SafeStyle {
+	/** Reads the canonical serialized value, or undefined when denied/invalid. */
+	readonly get: (property: string) => string | undefined;
+	/** Sets one policy-approved property. No coercion or URL-bearing CSS occurs. */
+	readonly set: (property: string, value: string) => boolean;
+	/** Removes one policy-approved property. */
+	readonly remove: (property: string) => boolean;
+}
+export type EventHandler<Event extends SafeEvent = SafeEvent> = (event: Event) => void;
 export type EventCleanup = () => void;
 export interface SafeTextNode {
 	setText(value: string): void;
 	getText(): string;
-	remove(): void;
+	detach(): void;
+	dispose(): void;
 }
 export interface SafeStyleSheet {
 	setCSS(value: string): void;
 	getCSS(): string;
-	remove(): void;
+	dispose(): void;
 }
-export interface DeclarativeListenerOptions {
-	preventDefault?: boolean;
-	stopPropagation?: boolean;
-	stopImmediatePropagation?: boolean;
-}
-export interface SafeElement {
-	addEventListener(type: string, handler: EventHandler, options?: DeclarativeListenerOptions): EventCleanup;
-	appendChild(child: SafeElement | SafeTextNode): void;
-	insertBefore(newChild: SafeElement | SafeTextNode, reference: SafeElement | SafeTextNode): void;
-	removeChild(child: SafeElement | SafeTextNode): void;
-	replaceChild(newChild: SafeElement | SafeTextNode, oldChild: SafeElement | SafeTextNode): void;
-	remove(): void;
-	setText(value: string): void;
-	getText(): string;
+export interface SafeElement extends EventMethods {
+	detach(): void;
+	dispose(): void;
+	focus(): void;
+	blur(): void;
+	addEventListener(type: PublicEventType, handler: EventHandler, options?: DeclarativeListenerOptions): EventCleanup;
 	setClass(value: string): void;
 	getClass(): string;
 	setId(value: string): void;
@@ -2266,29 +2514,22 @@ export interface SafeElement {
 	getData(key: string): string | undefined;
 	setAria(key: string, value: string): void;
 	getAria(key: string): string | undefined;
-	onClick(handler: EventHandler): EventCleanup;
-	onDblClick(handler: EventHandler): EventCleanup;
-	onMouseDown(handler: EventHandler): EventCleanup;
-	onMouseUp(handler: EventHandler): EventCleanup;
-	onMouseEnter(handler: EventHandler): EventCleanup;
-	onMouseLeave(handler: EventHandler): EventCleanup;
-	onMouseMove(handler: EventHandler): EventCleanup;
-	onPointerDown(handler: EventHandler): EventCleanup;
-	onPointerUp(handler: EventHandler): EventCleanup;
-	onPointerMove(handler: EventHandler): EventCleanup;
-	onContextMenu(handler: EventHandler): EventCleanup;
-	onKeyDown(handler: EventHandler): EventCleanup;
-	onKeyUp(handler: EventHandler): EventCleanup;
-	onFocus(handler: EventHandler): EventCleanup;
-	onBlur(handler: EventHandler): EventCleanup;
-	onTouchStart(handler: EventHandler): EventCleanup;
-	onTouchEnd(handler: EventHandler): EventCleanup;
-	onTouchMove(handler: EventHandler): EventCleanup;
-	onScroll(handler: EventHandler): EventCleanup;
-	style: SafeStyle;
+	readonly style: SafeStyle;
 }
-export interface SafeInputElement extends SafeElement {
-	setType(type: string): void;
+export interface TreeOperations {
+	appendChild(child: SafeElement | SafeTextNode): void;
+	insertBefore(newChild: SafeElement | SafeTextNode, reference: SafeElement | SafeTextNode): void;
+	removeChild(child: SafeElement | SafeTextNode): void;
+	replaceChild(newChild: SafeElement | SafeTextNode, oldChild: SafeElement | SafeTextNode): void;
+}
+export interface SafeContainerElement extends SafeElement, TreeOperations {
+	setText(value: string): void;
+	getText(): string;
+}
+export interface SafeVoidElement extends SafeElement {
+}
+export interface SafeInputElement extends SafeVoidElement {
+	setType(type: (typeof ALLOWED_INPUT_TYPES)[number]): void;
 	setValue(value: string): void;
 	getValue(): string;
 	setPlaceholder(value: string): void;
@@ -2302,16 +2543,15 @@ export interface SafeInputElement extends SafeElement {
 	setStep(value: string): void;
 	setMinLength(value: number): void;
 	setMaxLength(value: number): void;
+	setMultiple(value: boolean): void;
 	setPattern(value: string): void;
-	setAutocomplete(value: string): void;
-	setAutofocus(value: boolean): void;
+	setAutocomplete(value: "off"): void;
+	setAutofocus(value: false): void;
 	setName(value: string): void;
 	setInputMode(value: string): void;
 	setEnterKeyHint(value: string): void;
-	onChange(handler: EventHandler): EventCleanup;
-	onInput(handler: EventHandler): EventCleanup;
 }
-export interface SafeTextareaElement extends SafeElement {
+export interface SafeTextareaElement extends SafeContainerElement {
 	setValue(value: string): void;
 	getValue(): string;
 	setPlaceholder(value: string): void;
@@ -2324,48 +2564,48 @@ export interface SafeTextareaElement extends SafeElement {
 	setCols(value: number): void;
 	setWrap(value: string): void;
 	setName(value: string): void;
-	setAutocomplete(value: string): void;
-	onChange(handler: EventHandler): EventCleanup;
-	onInput(handler: EventHandler): EventCleanup;
+	setAutocomplete(value: "off"): void;
 }
-export interface SafeSelectElement extends SafeElement {
+export interface SafeSelectElement extends SafeContainerElement {
+	setAutocomplete(value: "off"): void;
 	setValue(value: string): void;
 	getValue(): string;
 	setDisabled(value: boolean): void;
 	setRequired(value: boolean): void;
 	setMultiple(value: boolean): void;
 	setName(value: string): void;
-	onChange(handler: EventHandler): EventCleanup;
 }
-export interface SafeOptionElement extends SafeElement {
+export interface SafeOptionElement extends SafeContainerElement {
+	getValue(): string;
 	setValue(value: string): void;
 	setSelected(value: boolean): void;
 	setDisabled(value: boolean): void;
 	setLabel(value: string): void;
 }
-export interface SafeButtonElement extends SafeElement {
-	setType(type: string): void;
+export interface SafeButtonElement extends SafeContainerElement {
+	getValue(): string;
+	setType(type: "button"): void;
 	setDisabled(value: boolean): void;
 	setName(value: string): void;
 	setValue(value: string): void;
 }
-export interface SafeLabelElement extends SafeElement {
+export interface SafeLabelElement extends SafeContainerElement {
 	setFor(value: string): void;
 }
-export interface SafeFieldsetElement extends SafeElement {
+export interface SafeFieldsetElement extends SafeContainerElement {
 	setDisabled(value: boolean): void;
 }
-export interface SafeImageElement extends SafeElement {
+export interface SafeImageElement extends SafeVoidElement {
 	setSrc(url: string): void;
 	setAlt(value: string): void;
 	setWidth(value: number): void;
 	setHeight(value: number): void;
 	setLoading(value: string): void;
 }
-export interface SafeAnchorElement extends SafeElement {
+export interface SafeAnchorElement extends SafeContainerElement {
 	setHref(url: string): void;
 }
-export interface SafeVideoElement extends SafeElement {
+export interface SafeVideoElement extends SafeContainerElement {
 	setSrc(url: string): void;
 	setWidth(value: number): void;
 	setHeight(value: number): void;
@@ -2375,115 +2615,141 @@ export interface SafeVideoElement extends SafeElement {
 	setMuted(value: boolean): void;
 	setPoster(url: string): void;
 }
-export interface SafeAudioElement extends SafeElement {
+export interface SafeAudioElement extends SafeContainerElement {
 	setSrc(url: string): void;
 	setControls(value: boolean): void;
 	setAutoplay(value: boolean): void;
 	setLoop(value: boolean): void;
 	setMuted(value: boolean): void;
 }
-export interface SafeSourceElement extends SafeElement {
+export interface SafeSourceElement extends SafeVoidElement {
 	setSrc(url: string): void;
 	setType(value: string): void;
 }
-export interface SafeCanvasElement extends SafeElement {
+export interface SafeCanvasElement extends SafeContainerElement {
 	setWidth(value: number): void;
 	setHeight(value: number): void;
 }
-export interface SafeTableCellElement extends SafeElement {
+export interface SafeTableCellElement extends SafeContainerElement {
 	setColspan(value: number): void;
 	setRowspan(value: number): void;
-	setScope(value: string): void;
 	setHeaders(value: string): void;
 }
-export interface SafeDetailsElement extends SafeElement {
+export interface SafeTableHeaderCellElement extends SafeTableCellElement {
+	setScope(value: string): void;
+}
+export interface SafeDetailsElement extends SafeContainerElement {
 	setOpen(value: boolean): void;
 }
-export interface SafeDialogElement extends SafeElement {
+export interface SafeDialogElement extends SafeContainerElement {
 	setOpen(value: boolean): void;
 }
-export interface SafeProgressElement extends SafeElement {
+export interface SafeProgressElement extends SafeContainerElement {
 	setValue(value: number): void;
 	setMax(value: number): void;
 }
-export interface SafeMeterElement extends SafeElement {
+export interface SafeMeterElement extends SafeContainerElement {
+	setLow(value: number): void;
+	setHigh(value: number): void;
+	setOptimum(value: number): void;
 	setValue(value: number): void;
 	setMin(value: number): void;
 	setMax(value: number): void;
 }
-export type ListType = "unordered" | "ordered" | "description";
-export interface SafeListElement extends SafeElement {
-	createItem(): SafeElement;
+export type ListType = (typeof LIST_TYPES)[number];
+export interface SafeTrackElement extends SafeVoidElement {
+	setSrc(value: string): void;
+	setKind(value: string): void;
+	setSrclang(value: string): void;
+	setLabel(value: string): void;
+	setDefault(value: boolean): void;
 }
-export interface SafeDescriptionListElement extends SafeElement {
-	createTerm(): SafeElement;
-	createDescription(): SafeElement;
+export interface SafeOptgroupElement extends SafeContainerElement {
+	setLabel(value: string): void;
+	setDisabled(value: boolean): void;
 }
-export type FormattingTag = "strong" | "em" | "small" | "b" | "i" | "u" | "code" | "kbd" | "samp" | "var" | "sub" | "sup" | "mark" | "abbr" | "cite";
+export interface SafeOutputElement extends SafeContainerElement {
+	setValue(value: string): void;
+	getValue(): string;
+	setFor(value: string): void;
+	setName(value: string): void;
+}
+export interface SafeListElement extends SafeContainerElement {
+	createItem(): SafeContainerElement;
+}
+export interface SafeDescriptionListElement extends SafeContainerElement {
+	createTerm(): SafeContainerElement;
+	createDescription(): SafeContainerElement;
+}
+export type FormattingTag = (typeof FORMATTING_TAGS)[number];
 export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
-interface SafeDocument {
-	createDiv(): SafeElement;
-	createSpan(): SafeElement;
-	createSection(): SafeElement;
-	createArticle(): SafeElement;
-	createNav(): SafeElement;
-	createHeader(): SafeElement;
-	createFooter(): SafeElement;
-	createMain(): SafeElement;
-	createAside(): SafeElement;
-	createFigure(): SafeElement;
-	createFigcaption(): SafeElement;
-	createText(): SafeElement;
-	createHeading(level: HeadingLevel): SafeElement;
-	createFormatting(format: FormattingTag): SafeElement;
-	createBlockquote(): SafeElement;
-	createPre(): SafeElement;
+export interface SafeDocument extends TreeOperations {
+	dispose(): void;
+	createBdi(): SafeContainerElement;
+	createDiv(): SafeContainerElement;
+	createSpan(): SafeContainerElement;
+	createSection(): SafeContainerElement;
+	createArticle(): SafeContainerElement;
+	createNav(): SafeContainerElement;
+	createHeader(): SafeContainerElement;
+	createFooter(): SafeContainerElement;
+	createMain(): SafeContainerElement;
+	createAside(): SafeContainerElement;
+	createFigure(): SafeContainerElement;
+	createFigcaption(): SafeContainerElement;
+	createParagraph(): SafeContainerElement;
+	createHeading(level: HeadingLevel): SafeContainerElement;
+	createFormatting(format: FormattingTag): SafeContainerElement;
+	createBlockquote(): SafeContainerElement;
+	createPre(): SafeContainerElement;
+	createList(type: "ordered" | "unordered"): SafeListElement;
+	createList(type: "description"): SafeDescriptionListElement;
 	createList(type: ListType): SafeListElement | SafeDescriptionListElement;
-	createListItem(): SafeElement;
-	createTerm(): SafeElement;
-	createDescription(): SafeElement;
-	createTable(): SafeElement;
-	createThead(): SafeElement;
-	createTbody(): SafeElement;
-	createTfoot(): SafeElement;
-	createTr(): SafeElement;
-	createTh(): SafeTableCellElement;
+	createListItem(): SafeContainerElement;
+	createTerm(): SafeContainerElement;
+	createDescription(): SafeContainerElement;
+	createTable(): SafeContainerElement;
+	createThead(): SafeContainerElement;
+	createTbody(): SafeContainerElement;
+	createTfoot(): SafeContainerElement;
+	createTr(): SafeContainerElement;
+	createTh(): SafeTableHeaderCellElement;
 	createTd(): SafeTableCellElement;
-	createCaption(): SafeElement;
-	createColgroup(): SafeElement;
-	createCol(): SafeElement;
+	createCaption(): SafeContainerElement;
+	createColgroup(): SafeContainerElement;
+	createCol(): SafeVoidElement;
 	createButton(): SafeButtonElement;
 	createInput(): SafeInputElement;
 	createSelect(): SafeSelectElement;
 	createOption(): SafeOptionElement;
-	createOptgroup(): SafeElement;
+	createOptgroup(): SafeOptgroupElement;
 	createTextarea(): SafeTextareaElement;
 	createLabel(): SafeLabelElement;
 	createFieldset(): SafeFieldsetElement;
-	createLegend(): SafeElement;
+	createLegend(): SafeContainerElement;
 	createImage(): SafeImageElement;
 	createVideo(): SafeVideoElement;
 	createAudio(): SafeAudioElement;
 	createSource(): SafeSourceElement;
-	createTrack(): SafeElement;
-	createPicture(): SafeElement;
+	createTrack(): SafeTrackElement;
+	createPicture(): SafeContainerElement;
 	createCanvas(): SafeCanvasElement;
 	createAnchor(): SafeAnchorElement;
 	createDetails(): SafeDetailsElement;
-	createSummary(): SafeElement;
+	createSummary(): SafeContainerElement;
 	createDialog(): SafeDialogElement;
-	createHr(): SafeElement;
-	createBr(): SafeElement;
-	createWbr(): SafeElement;
+	createHr(): SafeVoidElement;
+	createBr(): SafeVoidElement;
+	createWbr(): SafeVoidElement;
 	createProgress(): SafeProgressElement;
 	createMeter(): SafeMeterElement;
-	createOutput(): SafeElement;
-	createTime(): SafeElement;
-	createData(): SafeElement;
-	createRuby(): SafeElement;
-	createRt(): SafeElement;
-	createRp(): SafeElement;
-	createRawText(): SafeTextNode;
+	createOutput(): SafeOutputElement;
+	createTime(): SafeContainerElement;
+	createData(): SafeContainerElement;
+	createRuby(): SafeContainerElement;
+	createRt(): SafeContainerElement;
+	createRp(): SafeContainerElement;
+	createTextNode(value?: string): SafeTextNode;
 	createStyle(): SafeStyleSheet;
 	getElement(id: string): SafeElement | null;
 }
@@ -2491,12 +2757,15 @@ declare class ExtensionUI {
 	private id;
 	private signal;
 	private frame?;
+	private domain?;
+	private scopes;
 	private aliases;
-	private names;
 	constructor(id: string, signal: AbortSignal);
+	grantInternetScope(url: URL): void;
+	setInternetScopes(scopes: string[]): void;
+	getDomain(): SafeDomain;
 	private frameDocument;
-	factories(): SafeDocument;
-	document(alias: string, handle?: number): SafeDocument;
+	document(alias: string): SafeDocument;
 }
 declare function grantStaticPermissions({ id, artifactSha256, permissions, ui, signal, }: {
 	"id": string;
@@ -4235,9 +4504,6 @@ declare global {
 	}
 }
 export type KaedeNamespaceType = Window["__KAEDE__"];
-
-export {
-	SafeDocument as SandboxUIDocument,
-};
+export type SandboxUIDocument = Omit<SafeDocument, "dispose">;
 
 export {};

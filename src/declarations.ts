@@ -1460,4 +1460,4 @@ declare global {
 /* Export the Kaede namespace type */
 export type KaedeNamespaceType = Window["__KAEDE__"];
 
-export type { SafeDocument as SandboxUIDocument } from "ark-of-atrahasis";
+export type SandboxUIDocument = Omit<import("ark-of-atrahasis").SafeDocument, "dispose">;

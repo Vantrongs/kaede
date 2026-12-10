@@ -3,7 +3,7 @@ import type { ResponseMetadata } from "@/lib/permissions/safe-response.ts";
 import type { Lifecycle } from "../lifecycle-hooks.ts";
 import type { CheckedValues, EventSnapshot, UIOp } from "./ui-protocol.ts";
 
-export type Level = "debug" | "info" | "warn" | "error";
+export type Level = "trace" | "debug" | "info" | "warn" | "error";
 export type FetchResult = ResponseMetadata & { "handle": number | null };
 
 export type ReleaseBody = { "kind": "release-body"; "id": number };
@@ -19,6 +19,7 @@ export type Request =
 
 export type Reply = string | Array<string | false> | FetchResult | ArrayBuffer | null;
 export type ToWorker =
+  | { "kind": "internet-scopes"; "scopes": string[] }
   | { "kind": "start"; "id": string; "code": string; "permissions": string[] }
   | { "kind": "lifecycle"; "method": Lifecycle }
   | {
