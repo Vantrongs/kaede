@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ask } from "@tauri-apps/plugin-dialog";
-import { useEventListener, useIntervalFn } from "@vueuse/core";
+import { useIntervalFn } from "@vueuse/core";
 import { computed, type ComputedRef, inject, provide, ref, watch, watchEffect } from "vue";
 
 import MaterialRipple from "@/components/general/base/MaterialRipple.vue";
@@ -200,21 +200,10 @@ const { resume, pause } = useIntervalFn(() => {
   }
 }, 1000, { "immediate": false });
 
-useEventListener(document, "visibilitychange", () => {
-  if (document.hidden) {
-    pause();
-  } else if (playingId.value) {
-    accruePlaytime(playingId.value);
-    resume();
-  }
-});
-
 watch(playingId, (id, _, onCleanup) => {
   if (id) {
     previousIntervalTime = Date.now();
-    if (!document.hidden) {
-      resume();
-    }
+    resume();
     onCleanup(() => {
       pause();
       accruePlaytime(id);

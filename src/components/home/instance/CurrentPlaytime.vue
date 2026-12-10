@@ -85,7 +85,7 @@ function handleSwitch(): void {
       >
         <span
           id="__home-page__current-playtime-information-time-text"
-          class="block w-full text-start text-nowrap"
+          class="block w-full whitespace-nowrap text-start"
         >
           {{ playTime }}
         </span>

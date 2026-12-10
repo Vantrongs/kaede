@@ -81,7 +81,7 @@ test("video follows initial and changed visibility until unmount", async () => {
   expect(replacement.play).toHaveBeenCalledTimes(2);
 });
 
-test("Home accrues only the selected instance's active gameplay time", async () => {
+test("Home accrues the selected instance's active gameplay time even while hidden", async () => {
   mock.module("@/components/general/base/MaterialRipple.vue", () => ({ "default": {} }));
   mock.module("@/lib/launcher/scopes/fetching", () => ({ "default": {} }));
   mock.module("@/extendable/global-internals.ts", () => ({ "GlobalInternals": { "logs": {} } }));
@@ -102,20 +102,13 @@ test("Home accrues only the selected instance's active gameplay time", async () 
   jest.advanceTimersByTime(1000);
   expect(instances.first.playTime).toBe(1100);
   setHidden(true);
-  expect(jest.getTimerCount()).toBe(0);
   jest.advanceTimersByTime(5300);
-  expect(instances.first.playTime).toBe(1100);
-  setHidden(false);
-  expect(instances.first.playTime).toBe(6400);
-  jest.advanceTimersByTime(1000);
-  expect(instances.first.playTime).toBe(7400);
-  setHidden(true);
-  jest.advanceTimersByTime(200);
+  expect(instances.first.playTime).toBe(6100);
   state.selected.currentInstance = "second";
   await nextTick();
-  expect(instances.first.playTime).toBe(7600);
-  expect(jest.getTimerCount()).toBe(0);
+  expect(instances.first.playTime).toBe(6400);
   jest.advanceTimersByTime(2400);
+  expect(instances.second.playTime).toBe(2010);
   launches.second.launching = 0;
   await nextTick();
   expect(instances.second.playTime).toBe(2410);

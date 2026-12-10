@@ -4,6 +4,23 @@ import { onMounted, type ShallowRef, shallowRef } from "vue";
 import Errors from "@/lib/errors";
 import { log } from "@/lib/logging/log.ts";
 
+const pendingReads = new WeakMap<() => Promise<unknown>, Promise<unknown>>;
+
+function readUsage<T>(read: () => Promise<T>): Promise<T> {
+  const pending = pendingReads.get(read);
+
+  if (pending) {
+    return pending as Promise<T>;
+  }
+  const request = read();
+  const clear = (): boolean => pendingReads.delete(read);
+
+  pendingReads.set(read, request);
+  void request.then(clear, clear);
+
+  return request;
+}
+
 export function useUsagePolling<T>(read: () => Promise<T>, initial: T): ShallowRef<T> {
   const reading = shallowRef<T>(initial);
   let generation = 0;
@@ -20,7 +37,7 @@ export function useUsagePolling<T>(read: () => Promise<T>, initial: T): ShallowR
 
     inFlight = true;
     try {
-      const value = await read();
+      const value = await readUsage(read);
 
       if (isActive.value && started === generation) {
         reading.value = value;

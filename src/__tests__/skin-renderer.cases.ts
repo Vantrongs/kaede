@@ -160,9 +160,9 @@ test("profile draws on demand and releases viewers created before or after teard
   setHidden(false);
   expect(stopLoop).not.toHaveBeenCalled();
   setHidden(true);
-  window.dispatchEvent(new Event("blur"));
   expect(gpu.stopAnimation).toHaveBeenCalledTimes(1);
   expect(stopLoop).toHaveBeenCalledTimes(1);
+  window.dispatchEvent(new Event("blur"));
   expect(gpu.render).toHaveBeenCalledTimes(5);
   setHidden(false);
   view.bindings.startWalk();

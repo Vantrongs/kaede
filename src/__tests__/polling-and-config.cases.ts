@@ -78,14 +78,46 @@ test.each([
   expect(read).toHaveBeenCalledTimes(5);
 });
 
+test("a visible CPU widget remount shares its pending read and continues polling", async () => {
+  const first = Promise.withResolvers<string>();
+  const next = Promise.withResolvers<string>();
+  const read = mock(() => next.promise).mockImplementationOnce(() => first.promise);
+
+  mock.module("@/lib/development-mode", () => ({ "default": { "getCpuUsage": read } }));
+  const { "default": cpu } = await import("@/components/general/development-mode/CpuUsage.vue");
+
+  jest.useFakeTimers();
+  const old = mount<{ "usage": Ref<string> }>(cpu, "");
+
+  expect(read).toHaveBeenCalledTimes(1);
+  old.unmount();
+  const current = mount<{ "usage": Ref<string> }>(cpu, "");
+
+  jest.advanceTimersByTime(2000);
+  expect(read).toHaveBeenCalledTimes(1);
+  first.resolve("31.00");
+  await first.promise;
+  expect(old.bindings.usage.value).toBe("...");
+  expect(current.bindings.usage.value).toBe("31.00");
+
+  jest.advanceTimersByTime(1000);
+  expect(read).toHaveBeenCalledTimes(2);
+  next.resolve("42.00");
+  await next.promise;
+  expect(current.bindings.usage.value).toBe("42.00");
+});
+
 test("config sync ignores log visibility and watches persisted fields deeply", async () => {
   const sync = mock(() => {});
 
   mock.module("@/lib/configs", () => ({ "default": { sync } }));
   const { watchConfigSync } = await import("@/lib/watchers/watch-config-sync.ts");
   const config = Object.assign(state, {
-    "java"          : [{ "label": "Java", "path": "java" }],
-    "logs"          : { "show": false, "lineHeight": 12, "partsShown": { "level": true } },
+    "java": [{ "label": "Java", "path": "java" }],
+    "logs": {
+      "show"      : false, "filtering" : "", "mode"      : "kaede-launcher", "lineHeight": 12,
+      "partsShown": { "level": true }, "partsSize" : { "level": 5 },
+    },
     "config/example": { "value": 0 },
   });
 
@@ -97,6 +129,9 @@ test("config sync ignores log visibility and watches persisted fields deeply", a
     await nextTick();
     expect(jest.getTimerCount()).toBe(0);
     const changes = [
+      (): string => config.logs.filtering = "error",
+      (): string => config.logs.mode = "first",
+      (): number => config.logs.partsSize.level++,
       (): number => config.logs.lineHeight++,
       (): string => config.java[0].path = "jdk/bin/java",
       (): boolean => config.logs.partsShown.level = false,
