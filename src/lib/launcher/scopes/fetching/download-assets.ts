@@ -88,7 +88,7 @@ export async function downloadAssets({
     "validate"    : validAssets,
   });
 
-  if (!("data" in index)) return false;
+  if (signal?.aborted || !("data" in index)) return false;
   try {
     const missing = await FileManager.verifyPaths({
       "paths": [{ path, "hash": assetIndex.sha1 }], "algorithm": "sha1",

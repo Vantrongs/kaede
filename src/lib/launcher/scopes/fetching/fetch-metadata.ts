@@ -92,7 +92,7 @@ export async function readLaunchMetadata<T>(
     const result = await cachedMetadata({
       ...options, "baseDirectory": directories.base,
       "onFetch"      : () => {
-        statuses.current = LaunchStatus[scope].Fetching;
+        if (!options.signal?.aborted) statuses.current = LaunchStatus[scope].Fetching;
       },
     });
 

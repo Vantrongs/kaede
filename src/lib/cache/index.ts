@@ -198,7 +198,14 @@ function waitFor(request: Pending, signal?: AbortSignal): Promise<Document> {
     };
 
     signal.addEventListener("abort", abort, { "once": true });
-    request.result.finally(() => signal.removeEventListener("abort", abort)).then(resolve, reject);
+    request.result.then(value => {
+      signal.removeEventListener("abort", abort);
+      if (signal.aborted) reject(abortReason(signal));
+      else resolve(value);
+    }, error => {
+      signal.removeEventListener("abort", abort);
+      reject(signal.aborted ? abortReason(signal) : error);
+    });
   });
 }
 
