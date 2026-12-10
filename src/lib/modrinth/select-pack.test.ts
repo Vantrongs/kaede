@@ -9,7 +9,7 @@ import { HttpBackend } from "@/lib/network/http-backend.ts";
 
 import { usePackSelection } from "./select-pack.ts";
 
-test("selector sends metadata, cancels superseded work and reports errors", async () => {
+test("selector sends metadata and ignores superseded cancellation failures", async () => {
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
 
   Object.defineProperty(globalThis, "window", { "configurable": true, "value": { crypto } });
@@ -22,12 +22,15 @@ test("selector sends metadata, cancels superseded work and reports errors", asyn
     const jobs = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     let index = 0;
     let cancellations = 0;
-    const registered = Promise.withResolvers<void>();
+    const retry = Promise.withResolvers<void>();
     const ipc = mock((command: string) => {
       if (command === "download_mrpack") return jobs[index++].promise;
       if (command !== "cancel_downloads") throw new Error(command);
       if (++cancellations === 1) return false;
-      registered.resolve();
+      if (cancellations === 2) {
+        retry.resolve();
+        throw new Error("Cancellation retry failed");
+      }
 
       return true;
     });
@@ -74,7 +77,10 @@ test("selector sends metadata, cancels superseded work and reports errors", asyn
     expect(ipc).toHaveBeenCalledWith("download_mrpack", {
       "cancelId": secondId, "file": { "url": file.url, "size": file.size, "hashes": file.hashes },
     });
-    await registered.promise;
+    await retry.promise;
+    await Bun.sleep(0);
+    expect(selector.pending.value).toBe(secondId);
+    expect(selector.failure.value).toBe("");
     expect(ipc).toHaveBeenLastCalledWith("cancel_downloads", { "cancelId": firstId });
     jobs[0].resolve();
     await first;

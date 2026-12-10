@@ -1,6 +1,8 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { expect, mock, spyOn, test } from "bun:test";
 
+import { log } from "@/lib/logging/log.ts";
+
 import { fetchDocument } from "./fetch-document.ts";
 import { HttpBackend } from "./http-backend.ts";
 
@@ -11,13 +13,16 @@ test("documents preserve binary bytes, metadata and cancellation", async () => {
   try {
     const job = Promise.withResolvers<ArrayBuffer>();
     const retried = Promise.withResolvers<void>();
+    const acknowledgement = Promise.withResolvers<boolean>();
+
+    using warn = spyOn(log, "warn");
     let cancellations = 0;
     const ipc = mock((command: string) => {
       if (command === "fetch_http_document") return job.promise;
       if (++cancellations === 1) return false;
       retried.resolve();
 
-      return true;
+      return acknowledgement.promise;
     });
 
     mockIPC(ipc);
@@ -36,6 +41,9 @@ test("documents preserve binary bytes, metadata and cancellation", async () => {
 
     job.resolve(new Uint8Array([...prefix, 0, 10, 255]).buffer);
     await expect(fetch).rejects.toBe(abort.signal.reason);
+    acknowledgement.reject(new Error("Late cancellation failure"));
+    await Bun.sleep(0);
+    expect(warn).not.toHaveBeenCalled();
     await expect(fetchDocument("https://example.org", { "signal": abort.signal }))
       .rejects.toBe(abort.signal.reason);
 

@@ -272,7 +272,9 @@ impl ObjectTree {
                         )))
                     }
                     Ok(meta) => {
-                        let actual = modpack_hashes(&path).map_err(DownloadError::other)?;
+                        let actual = fs::File::open(&path)
+                            .and_then(modpack_hashes)
+                            .map_err(DownloadError::other)?;
                         if actual.0 == expected_hash {
                             if actual.1 != expected_sha1 || meta.len() != expected_size {
                                 return Err(DownloadError::Integrity(format!(

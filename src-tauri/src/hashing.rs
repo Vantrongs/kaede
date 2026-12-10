@@ -40,8 +40,7 @@ pub(crate) fn to_hex(digest: &[u8]) -> String {
     hex
 }
 
-fn read_chunks(path: &Path, mut update: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut file = File::open(path)?;
+fn read_chunks(mut file: impl Read, mut update: impl FnMut(&[u8])) -> io::Result<()> {
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let len = file.read(&mut buffer)?;
@@ -54,14 +53,14 @@ fn read_chunks(path: &Path, mut update: impl FnMut(&[u8])) -> io::Result<()> {
 
 pub fn hash_file<D: Digest>(path: &Path) -> io::Result<String> {
     let mut digest = D::new();
-    read_chunks(path, |chunk| digest.update(chunk))?;
+    read_chunks(File::open(path)?, |chunk| digest.update(chunk))?;
     Ok(to_hex(&digest.finalize()))
 }
 
-pub fn modpack_hashes(path: &Path) -> io::Result<(String, String)> {
+pub fn modpack_hashes(file: impl Read) -> io::Result<(String, String)> {
     let mut sha512 = sha2::Sha512::new();
     let mut sha1 = Sha1::new();
-    read_chunks(path, |chunk| {
+    read_chunks(file, |chunk| {
         sha512.update(chunk);
         sha1.update(chunk);
     })?;

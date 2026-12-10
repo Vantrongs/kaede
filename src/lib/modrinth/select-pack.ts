@@ -47,6 +47,7 @@ export function usePackSelection(apply: (pack: Pack) => void): {
   };
   const select = async (files: Files): Promise<void> => {
     let cancelId: string | undefined;
+    const current = (): boolean => pending.value === cancelId;
 
     try {
       stop();
@@ -62,7 +63,7 @@ export function usePackSelection(apply: (pack: Pack) => void): {
       if (HttpBackend.current === "tauri") {
         result = await invokeCancellable<Pack>(
           "download_mrpack", { cancelId, file }, cancelId, signal, error => {
-            failure.value = String(error);
+            if (current()) failure.value = String(error);
           },
         );
       } else {
@@ -71,13 +72,13 @@ export function usePackSelection(apply: (pack: Pack) => void): {
         result = await downloadPreviewPack(file, signal);
       }
 
-      if (pending.value === cancelId) {
+      if (current()) {
         apply(result);
       }
     } catch (error) {
-      if (pending.value === cancelId) failure.value = String(error);
+      if (current()) failure.value = String(error);
     } finally {
-      if (pending.value === cancelId) {
+      if (current()) {
         pending.value = undefined;
         controller = undefined;
       }

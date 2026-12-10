@@ -10,6 +10,7 @@ use crate::{
 ///
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use tauri::{ipc::Channel, Manager, State};
 use tokio::sync::watch;
@@ -175,26 +176,49 @@ pub(crate) fn download_mrpack<R: tauri::Runtime>(
 }
 
 fn cached_pack(path: &Path, pack: &PackRequest) -> Result<Option<MrpackSummary>, String> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || crate::mod_store::is_reparse_point(&meta) => {
+            return Ok(None)
+        }
+        Ok(_) => (),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
-    };
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    verified_pack(options.open(path).map_err(|e| e.to_string())?, pack)
+}
+
+fn verified_pack(mut file: File, pack: &PackRequest) -> Result<Option<MrpackSummary>, String> {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file()
         || crate::mod_store::is_reparse_point(&metadata)
         || metadata.len() != pack.size
     {
         return Ok(None);
     }
-    let (sha512, sha1) = crate::hashing::modpack_hashes(path).map_err(|e| e.to_string())?;
+    let (sha512, sha1) = crate::hashing::modpack_hashes(&mut file).map_err(|e| e.to_string())?;
     if !sha512.eq_ignore_ascii_case(&pack.hashes.sha512)
         || !sha1.eq_ignore_ascii_case(&pack.hashes.sha1)
     {
         return Ok(None);
     }
     // With both hashes verified, downloading these same bytes cannot repair an invalid archive.
-    let manifest = peek(path)?.ok_or("Missing modrinth.index.json")?;
-    Ok(Some(manifest))
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut archive = ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let manifest = read_manifest(&mut archive)?.ok_or("Missing modrinth.index.json")?;
+    Ok(Some(manifest.into_summary()))
 }
 
 async fn stage_pack(
@@ -817,14 +841,59 @@ mod tests {
     use super::*;
     use crate::downloads::mock_http::{accept_request, respond};
     use std::io::Write;
-    #[tokio::test]
-    async fn selector_restarts_partial_bodies_and_validates_before_publish() {
-        use crate::hashing::hash_bytes;
-        use std::io::{Read, Seek};
+    fn pack_bytes() -> Vec<u8> {
+        use std::io::Read;
         let mut zip = archive(&[(MANIFEST_ENTRY, r#"{"name":"Example"}"#)]).into_inner();
         zip.rewind().unwrap();
         let mut bytes = Vec::new();
         zip.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn cached_pack_checks_size_and_both_hashes_and_reads_the_open_file() {
+        use crate::hashing::hash_bytes;
+        let root = tempfile::tempdir().unwrap();
+        let bytes = pack_bytes();
+        let mut pack = PackRequest {
+            url: String::new(),
+            size: bytes.len() as u64,
+            hashes: RawHashes {
+                sha512: hash_bytes::<sha2::Sha512>(&bytes),
+                sha1: hash_bytes::<sha1::Sha1>(&bytes),
+            },
+        };
+        let path = root.path().join(format!("{}.mrpack", pack.hashes.sha512));
+        std::fs::write(&path, bytes).unwrap();
+        pack.size += 1;
+        assert!(cached_pack(&path, &pack).unwrap().is_none());
+        pack.size -= 1;
+        let sha1 = std::mem::replace(&mut pack.hashes.sha1, "0".repeat(40));
+        assert!(cached_pack(&path, &pack).unwrap().is_none());
+        pack.hashes.sha1 = sha1;
+        let sha512 = std::mem::replace(&mut pack.hashes.sha512, "0".repeat(128));
+        assert!(cached_pack(&path, &pack).unwrap().is_none());
+        pack.hashes.sha512 = sha512;
+
+        #[cfg(unix)]
+        {
+            let link = root.path().join("link.mrpack");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(cached_pack(&link, &pack).unwrap().is_none());
+        }
+        let opened = File::open(&path).unwrap();
+        std::fs::rename(&path, root.path().join("original")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(
+            verified_pack(opened, &pack).unwrap().unwrap().name,
+            "Example"
+        );
+    }
+
+    #[tokio::test]
+    async fn selector_restarts_partial_bodies_and_validates_before_publish() {
+        use crate::hashing::hash_bytes;
+        let bytes = pack_bytes();
         for fault in [
             "cached",
             "wrong_cached_hash",

@@ -24,7 +24,9 @@ export async function invokeCancellable<T>(
         timer = setTimeout(cancel, retryDelay);
         retryDelay = Math.min(maxRetryDelayMs, retryDelay * 2);
       }
-    }, onCancelError);
+    }, error => {
+      if (!settled) onCancelError(error);
+    });
   };
 
   signal.addEventListener("abort", cancel, { "once": true });
