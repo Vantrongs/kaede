@@ -39,12 +39,13 @@ import { globalStates } from "@/states/global.ts";
 
 const beginImport = useModpackImport();
 
-const { idRoot, projectId, projectIcon, close } = defineProps<{
+const { idRoot, projectId, projectIcon, toggleElement, close } = defineProps<{
   "idRoot"   : string;
   "projectId": string;
 
-  "projectIcon": string | null;
-  "close"      : () => void;
+  "projectIcon"   : string | null;
+  "toggleElement"?: HTMLElement | null;
+  "close"         : () => void;
 }>();
 
 const container = useTemplateRef("container");
@@ -53,7 +54,7 @@ const active = ref<() => boolean>();
 const pending = computed(() => active.value?.() ?? false);
 const importError = ref("");
 
-const { data, status, error } = useQuery({
+const { data, status, error, refetch } = useQuery({
   "queryKey": [
     "modrinth",
     ModrinthAPI.ProjectType,
@@ -152,7 +153,7 @@ async function handleClick(
   }
 }
 
-onClickOutside(container, close);
+onClickOutside(container, close, { "ignore": () => [toggleElement] });
 </script>
 
 <template>
@@ -193,7 +194,8 @@ onClickOutside(container, close);
       :id="`${idRoot}-error`"
       class="p-2"
     >
-      An error occurred: {{ error }}
+      {{ typeof error === "string" ? error : Errors.extract(error).message }}
+      <button :id="`${idRoot}-retry`" @click="refetch()">{{ translate("general.retry") }}</button>
     </div>
   </div>
 </template>

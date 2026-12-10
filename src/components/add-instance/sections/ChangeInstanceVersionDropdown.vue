@@ -18,6 +18,7 @@
 
 <script setup lang="ts">
 import { useQuery } from "@tanstack/vue-query";
+import { useEventListener } from "@vueuse/core";
 import { computed, markRaw, nextTick } from "vue";
 
 import { useConfigColors } from "@/composables/use-config-colors.ts";
@@ -127,6 +128,32 @@ function selectVersion(extractedVersion: string): void {
     "patchVersions": handledPatchVersions,
   };
 }
+
+let selectingPointer: number | undefined;
+
+function startSelection(version: string, event: PointerEvent): void {
+  selectingPointer = event.pointerId;
+  selectVersion(version);
+}
+
+function dragSelection(version: string, event: PointerEvent): void {
+  if (selectingPointer === event.pointerId && event.buttons === 1) selectVersion(version);
+}
+
+function confirmVersion(version: string, event?: PointerEvent): void {
+  if (event && selectingPointer !== event.pointerId) return;
+  selectingPointer = undefined;
+  selectVersion(version);
+  handleDropdown(false, event);
+}
+
+useEventListener(
+  () => containerProps.ref.value?.ownerDocument.defaultView,
+  ["pointerup", "pointercancel"],
+  (event: PointerEvent) => {
+    if (selectingPointer === event.pointerId) selectingPointer = undefined;
+  },
+);
 </script>
 
 <template>
@@ -152,15 +179,15 @@ function selectVersion(extractedVersion: string): void {
         :data-index="index"
         :title="versionLabel(entry)"
         :aria-label="versionLabel(entry)"
-        @keydown.enter.prevent="selectVersion(entry.version); handleDropdown(false)"
+        @keydown.enter.prevent="confirmVersion(entry.version)"
         @keydown.down.prevent="focusRow(index + 1)"
         @keydown.up.prevent="focusRow(index - 1)"
         @keydown.home.prevent="focusRow(0)"
         @keydown.end.prevent="focusRow(filteredVersions.length - 1)"
-        @pointerdown.left="selectVersion(entry.version)"
-        @pointerover="event => event.buttons === 1 && selectVersion(entry.version)"
-        @pointerup.left="event => { selectVersion(entry.version); handleDropdown(false, event) }"
-        @click="selectVersion(entry.version); handleDropdown(false)"
+        @pointerdown.left="startSelection(entry.version, $event)"
+        @pointerover="dragSelection(entry.version, $event)"
+        @pointerup.left="confirmVersion(entry.version, $event)"
+        @click="event => event.detail === 0 && confirmVersion(entry.version)"
         :id="`__add-instance-page__instance-version-dropdown-item-wrapper-${entry.version}`"
         :key="entry.version"
         class="__add-instance-page__instance-version-dropdown-item w-full flex shrink-0 flex-nowrap overflow-hidden border-b border-neutral-600 p-2 text-start hover:bg-[theme(colors.neutral.100/.1)]"

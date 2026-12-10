@@ -101,7 +101,9 @@ test("clean instance creation preserves the draft and library on a failed metada
       await save.promise;
     })
       .mockResolvedValue();
-    using message = spyOn(dialog, "message").mockRejectedValueOnce(new Error("dialog unavailable"));
+    const reporting = Promise.withResolvers<Awaited<ReturnType<typeof dialog.message>>>();
+
+    using message = spyOn(dialog, "message").mockReturnValueOnce(reporting.promise);
     using view = await mountComponent("add-instance/sections/CreateInstance", {}, app => {
       app.provide(LaunchStatesContextKey, {});
     }, [], true);
@@ -111,11 +113,19 @@ test("clean instance creation preserves the draft and library on a failed metada
     await writing.promise;
     expect(instanceStates).toEqual({ existing });
     expect(globalStates.currentPage).toBe(Routes.AddInstance);
+    expect(button.disabled).toBe(true);
     save.reject(new Error("disk full"));
+    await Bun.sleep(0);
+    try {
+      expect(message.mock.calls[0]?.[0]).toContain("save instance metadata");
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain("Create an Instance");
+    } finally {
+      reporting.reject(new Error("dialog unavailable"));
+    }
     await Bun.sleep(0);
     expect(view.root.querySelector("[role=alert]")?.textContent)
       .toContain("save instance metadata");
-    expect(message.mock.calls[0]?.[0]).toContain("save instance metadata");
     expect(instanceStates).toEqual({ existing });
     expect(page.instance).toEqual(draft);
     expect(view.root.contains(button)).toBe(true);

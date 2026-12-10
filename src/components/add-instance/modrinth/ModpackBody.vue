@@ -24,6 +24,8 @@ import type { marked as Marked } from "marked";
 import { useConfigColors } from "@/composables/use-config-colors.ts";
 import { ModrinthAPI } from "@/constants/modrinth.ts";
 import { GlobalObject } from "@/extendable/global-object.ts";
+import Errors from "@/lib/errors";
+import { translate } from "@/lib/general/translate.ts";
 import Modrinth from "@/lib/modrinth";
 
 const { idRoot, projectId } = defineProps<{
@@ -66,7 +68,7 @@ async function getUtilities(): Promise<{
   };
 }
 
-const { data, status, error } = useQuery({
+const { data, status, error, refetch } = useQuery({
   "queryKey": [
     "modrinth",
     ModrinthAPI.ProjectType,
@@ -120,7 +122,8 @@ const { data, status, error } = useQuery({
       class="p-4"
       :id="`${idRoot}-error`"
     >
-      An error occurred: {{ error }}
+      {{ typeof error === "string" ? error : Errors.extract(error).message }}
+      <button :id="`${idRoot}-retry`" @click="refetch()">{{ translate("general.retry") }}</button>
     </div>
   </div>
 </template>

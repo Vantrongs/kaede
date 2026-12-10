@@ -149,6 +149,8 @@ async function handleCreate(): Promise<void> {
           }
         }
       },
+    }).finally(() => {
+      creating.value = false;
     });
   } catch (error: unknown) {
     if (error instanceof InstanceDraftError) {
@@ -167,8 +169,6 @@ async function handleCreate(): Promise<void> {
 
     log.error(__PRE_BUNDLED_FILENAME__, title, detail);
     await report(detail, { title, "kind": "error" });
-  } finally {
-    creating.value = false;
   }
 }
 </script>

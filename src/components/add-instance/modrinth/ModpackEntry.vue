@@ -17,7 +17,7 @@
   -->
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, useTemplateRef } from "vue";
 
 import ModpackBody from "@/components/add-instance/modrinth/ModpackBody.vue";
 import ModpackVersionSelector from "@/components/add-instance/modrinth/ModpackVersionSelector.vue";
@@ -33,6 +33,7 @@ const { idRoot, entry } = defineProps<{
 
 const { styles } = useConfigColors();
 
+const importButton = useTemplateRef("importButton");
 const downloader = ref<boolean>(false);
 const expanded = ref<boolean>(false);
 
@@ -149,6 +150,7 @@ function handleImport(): void {
         <MaterialRipple />
       </button>
       <button
+        ref="importButton"
         :id="`${idRoot}-import-button`"
         @click="handleImport"
         class="absolute right-2 top-4 z-20 mr-2 block h-fit rounded-md p-2 bg-[theme(colors.neutral.100/.05)] hover:bg-[theme(colors.neutral.100/.1)]"
@@ -166,6 +168,7 @@ function handleImport(): void {
         :id-root="`${idRoot}-version-selector`"
         :project-id="entry.project_id"
         :project-icon="entry.icon_url"
+        :toggle-element="importButton"
         :close="() => downloader = false"
       />
     </Transition>

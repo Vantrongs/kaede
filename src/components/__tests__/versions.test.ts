@@ -72,18 +72,46 @@ for (const dropdown of [true, false]) {
         new view.browser.KeyboardEvent("keydown", { "key": "ArrowDown" }) as unknown as Event,
       );
       expect(view.root.ownerDocument.activeElement).toBe(second);
-      first.dispatchEvent(
-        new view.browser.PointerEvent("pointerdown", { "button": 0 }) as unknown as Event,
+      const pointer = (target: EventTarget, type: string, buttons: number): void => {
+        target.dispatchEvent(new view.browser.PointerEvent(type, {
+          "bubbles": true, "button": 0, buttons, "pointerId": 1,
+        }) as unknown as Event);
+      };
+      const selected = (): string | undefined => (
+        globalStates.pages["add-instance"].instance?.patchVersions["net.minecraft"]
       );
-      third.dispatchEvent(
-        new view.browser.PointerEvent("pointerover", { "buttons": 1 }) as unknown as Event,
-      );
-      expect(globalStates.pages["add-instance"].instance?.patchVersions["net.minecraft"])
-        .toBe("version-2");
-      third.dispatchEvent(
-        new view.browser.PointerEvent("pointerup", { "button": 0 }) as unknown as Event,
-      );
-      expect(properties.handleDropdown).toHaveBeenCalledTimes(1);
+      const original = selected();
+
+      pointer(viewport, "pointerdown", 1);
+      pointer(third, "pointerover", 1);
+      pointer(third, "pointerup", 0);
+      expect(selected()).toBe(original);
+      expect(properties.handleDropdown).not.toHaveBeenCalled();
+
+      for (const end of ["pointerup", "pointercancel"]) {
+        pointer(first, "pointerdown", 1);
+        pointer(view.root.ownerDocument.body, end, 0);
+        pointer(second, "pointerover", 1);
+        pointer(second, "pointerup", 0);
+        expect(selected()).toBe("version-0");
+        expect(properties.handleDropdown).not.toHaveBeenCalled();
+      }
+
+      pointer(first, "pointerdown", 1);
+      pointer(third, "pointerover", 1);
+      expect(selected()).toBe("version-2");
+      pointer(third, "pointerup", 0);
+      expect(properties.handleDropdown).toHaveBeenLastCalledWith(false, expect.objectContaining({
+        "type": "pointerup",
+      }));
+
+      pointer(second, "pointerdown", 1);
+      pointer(second, "pointerup", 0);
+      second.dispatchEvent(new view.browser.MouseEvent("click", {
+        "bubbles": true, "detail": 1,
+      }) as unknown as Event);
+      expect(selected()).toBe("version-1");
+      expect(properties.handleDropdown).toHaveBeenCalledTimes(2);
     }
     for (const [index, row] of rows().entries()) {
       if (dropdown) {
