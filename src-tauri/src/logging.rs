@@ -28,7 +28,30 @@ pub struct LogTail {
     path: PathBuf,
     last_issued: Mutex<u64>,
     retention_enabled: AtomicBool,
-    logged_bytes: Mutex<u64>,
+    active_log: Mutex<ActiveLog>,
+}
+
+#[derive(Default)]
+struct ActiveLog {
+    bytes: u64,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+    #[cfg(not(unix))]
+    identity: Option<std::time::SystemTime>,
+}
+
+impl ActiveLog {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            bytes: meta.len(),
+            #[cfg(unix)]
+            identity: Some((meta.dev(), meta.ino())),
+            #[cfg(not(unix))]
+            identity: meta.created().ok(),
+        }
+    }
 }
 
 const MAX_SAFE_ID: u64 = (1 << 53) - 1;
@@ -229,7 +252,7 @@ impl LogTail {
             path,
             last_issued: Default::default(),
             retention_enabled: Default::default(),
-            logged_bytes: Default::default(),
+            active_log: Default::default(),
         }
     }
 }
@@ -934,32 +957,38 @@ fn dated_archive(name: &str) -> bool {
 
 impl LogTail {
     pub(crate) fn seed_active_size(&self) -> io::Result<()> {
-        *self.logged_bytes.lock().unwrap_or_else(|e| e.into_inner()) = self.path.metadata()?.len();
+        let mut active = self.active_log.lock().unwrap_or_else(|e| e.into_inner());
+        *active = ActiveLog::from_metadata(&self.path.metadata()?);
         Ok(())
     }
 
     pub(crate) fn write_record(self: &Arc<Self>, count: u64, limit: u64, write: impl FnOnce()) {
         // Serialize dispatch and accounting so concurrent formatters observe the file's write order.
-        let mut active = self.logged_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active_log.lock().unwrap_or_else(|e| e.into_inner());
         write();
-        let next = active.saturating_add(count);
-        let crosses_limit = *active != 0 && next > limit;
+        let next = active.bytes.saturating_add(count);
+        let crosses_limit = active.bytes != 0 && next > limit;
         // The plugin flushes before dispatch returns. A shorter file also catches external rotation.
         let rotated = match self.path.metadata() {
             Ok(meta) => {
-                let size = meta.len();
-                let rotated = size < *active || (crosses_limit && size == count);
-                *active = size;
+                let current = ActiveLog::from_metadata(&meta);
+                let rotated = active
+                    .identity
+                    .zip(current.identity)
+                    .is_some_and(|(a, b)| a != b)
+                    || current.bytes < active.bytes
+                    || (crosses_limit && current.bytes == count);
+                *active = current;
                 rotated
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let disappeared = *active != 0;
-                *active = 0;
+                let disappeared = active.bytes != 0;
+                *active = ActiveLog::default();
                 disappeared
             }
             Err(_) => {
                 // A temporarily inaccessible path still follows the plugin's byte-count rule.
-                *active = if crosses_limit { count } else { next };
+                active.bytes = if crosses_limit { count } else { next };
                 crosses_limit
             }
         };
@@ -1067,12 +1096,7 @@ mod retention_tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn trim_follows_rotation_after_exact_fit_and_after_an_oversized_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let latest = dir.path().join("latest.log");
-        std::fs::write(&latest, [0; 8]).unwrap();
-        let tail = Arc::new(LogTail::new(latest.clone()));
+    fn rotating_logger(tail: &Arc<LogTail>) -> Box<dyn log::Log> {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
@@ -1081,7 +1105,7 @@ mod retention_tests {
             .clear_targets()
             .target(tauri_plugin_log::Target::new(
                 tauri_plugin_log::TargetKind::Folder {
-                    path: dir.path().into(),
+                    path: tail.path.parent().unwrap().into(),
                     file_name: Some("latest".into()),
                 },
             ))
@@ -1096,6 +1120,52 @@ mod retention_tests {
             })
             .split(app.handle())
             .unwrap();
+        logger
+    }
+
+    #[tokio::test]
+    async fn rotation_after_an_external_truncate_trims_the_oldest_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = dir.path().join("latest.log");
+        std::fs::write(&latest, [0; 8]).unwrap();
+        let tail = Arc::new(LogTail::new(latest.clone()));
+        let logger = rotating_logger(&tail);
+        tail.seed_active_size().unwrap();
+        File::create(&latest).unwrap();
+        logger.log(&log::Record::builder().args(format_args!("a")).build());
+        assert_eq!(std::fs::read(&latest).unwrap(), b"a\n");
+
+        for n in 0..ARCHIVES {
+            File::create(dir.path().join(format!("kaede-{n}.log")))
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        tail.trim_archives().unwrap();
+        logger.log(&log::Record::builder().args(format_args!("bc")).build());
+        assert_eq!(std::fs::read(latest).unwrap(), b"bc\n");
+        let archive = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| dated_archive(path.file_name().unwrap().to_str().unwrap()))
+            .unwrap();
+        assert_eq!(std::fs::read(archive).unwrap(), b"a\n");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while dir.path().join("kaede-0.log").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trim_follows_rotation_after_exact_fit_and_after_an_oversized_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = dir.path().join("latest.log");
+        std::fs::write(&latest, [0; 8]).unwrap();
+        let tail = Arc::new(LogTail::new(latest.clone()));
+        let logger = rotating_logger(&tail);
         tail.seed_active_size().unwrap();
         for n in 0..ARCHIVES {
             File::create(dir.path().join(format!("kaede-{n}.log"))).unwrap();

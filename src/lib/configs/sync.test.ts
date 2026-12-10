@@ -47,6 +47,9 @@ test("only persisted log settings trigger config synchronization", async () => {
     expect(changed).not.toHaveBeenCalled();
     states.logs.partsShown.level = false;
     expect(changed).toHaveBeenCalledTimes(1);
+    Object.assign(states.logs, { "extensionSetting": "custom" });
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(projectConfig(states).logs).toHaveProperty("extensionSetting", "custom");
   } finally {
     stop();
   }
@@ -81,12 +84,17 @@ test("sync preserves unreadable config until a successful read", () => withTestW
 
     const parsedFile = { "status": "loaded" as const, "data": GlobalInternals.initialConfig };
 
-    await Configs.get({ "baseDirectory": "another-profile", parsedFile });
-    await Configs.sync();
-    expect(writes).toHaveLength(0);
+    Object.assign(globalStates.logs, { "extensionSetting": "custom" });
     await Configs.get({ parsedFile });
     await Configs.sync();
+    expect(writes).toHaveLength(0);
+    await Configs.getSafe({ "baseDirectory": "another-profile", parsedFile });
+    await Configs.sync();
+    expect(writes).toHaveLength(0);
+    await Configs.getSafe({ parsedFile });
+    await Configs.sync();
     expect(writes).toHaveLength(1);
+    expect(JSON.parse(stored).logs.extensionSetting).toBe("custom");
     expect(JSON.parse(stored).locale).toBe("fr");
   } finally {
     GlobalInternals.initialConfig = original;

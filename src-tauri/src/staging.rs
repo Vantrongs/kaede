@@ -88,6 +88,8 @@ impl Staging {
         Ok(Some(pin))
     }
     fn cleanup(&self, only: Option<PathBuf>, protected: Vec<PathBuf>) -> io::Result<()> {
+        use io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
+
         let Some(staging) = self.directory()? else {
             return Ok(());
         };
@@ -127,7 +129,10 @@ impl Staging {
                 Ok(target) => {
                     targets.insert(target);
                 }
-                Err(e) => log::warn!("Cannot resolve protected archive {}: {e}", path.display()),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory | InvalidInput) => {
+                    log::warn!("Cannot resolve protected archive {}: {e}", path.display())
+                }
+                Err(e) => return Err(e),
             }
         }
         for path in paths {
@@ -205,6 +210,41 @@ mod tests {
         let store = Staging::new(dir.path());
         assert!(store.pin(&staging.join("modrinth-link.mrpack")).is_err());
         assert!(store.cleanup(None, vec![]).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn inaccessible_saved_alias_preserves_the_staged_archive() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("cache/mrpack-staging");
+        fs::create_dir_all(&staging).unwrap();
+        let archive = staging.join("modrinth-saved.mrpack");
+        fs::write(&archive, b"saved").unwrap();
+        let parent = dir.path().join("aliases");
+        fs::create_dir(&parent).unwrap();
+        let alias = parent.join("saved");
+        symlink(&archive, &alias).unwrap();
+        fs::write(
+            dir.path().join("instances.json"),
+            serde_json::json!({"game": {"modpackPath": alias}}).to_string(),
+        )
+        .unwrap();
+        let permissions = parent.metadata().unwrap().permissions();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+        let resolution = alias.canonicalize();
+        let result = Staging::new(dir.path()).cleanup(None, vec![]);
+        fs::set_permissions(&parent, permissions).unwrap();
+
+        // Privileged test runners can traverse the directory despite its mode.
+        match resolution {
+            Ok(_) => result.unwrap(),
+            Err(e) => {
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+        assert_eq!(fs::read(archive).unwrap(), b"saved");
     }
     #[cfg(windows)]
     #[test]

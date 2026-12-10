@@ -58,10 +58,14 @@ test("concurrent refreshes preserve both updates and recover from a failed write
 
   write.mockRejectedValueOnce(failure);
   await expect(resolveAccountAtIndex(original, 0)).rejects.toMatchObject({
-    "message": "Failed to save the updated accounts",
+    "message": expect.stringContaining(failure.message),
     "cause"  : failure,
   });
+  expect(logged).not.toHaveBeenCalled();
+  write.mockRejectedValueOnce(failure);
+  expect(await Configs.writeAccounts({ "accounts": original })).toBe(false);
   expect(logged).toHaveBeenCalledTimes(1);
+  expect(logged.mock.calls[0].join(" ")).toContain(failure.message);
   await Promise.all([
     resolveAccountAtIndex(original, 0),
     Configs.updateAccounts(current => [...current, profile("added")]),

@@ -41,40 +41,36 @@ type AccountWrite = {
   "baseDirectory"?: string;
 };
 
-export function writeAccounts(input: AccountWrite): Promise<boolean> {
-  return serializeWrite(() => persistAccounts(input)).then(() => true, () => false);
-}
-
-async function persistAccounts({ accounts, baseDirectory }: AccountWrite): Promise<void> {
-  for (const [index, entry] of accounts.entries()) {
-    const account: AccountType | false = Schemas.validate.account({
-      "value": entry,
-      "label": "account data (before writing)",
-      "info" : {
-        "id"   : entry?.profile?.name,
-        "index": index,
-      },
-    });
-
-    if (account === false) {
-      throw new Error(`Invalid accounts file entry at index ${index}`);
-    }
-  }
-
+export async function writeAccounts(input: AccountWrite): Promise<boolean> {
   try {
-    const accountsPath = FileManager.join(
-      baseDirectory ?? FileManager.getBaseDirectory(),
-      FileStructure.Files.Accounts,
-    );
+    await serializeWrite(() => writeAccountsOrThrow(input));
+    log.debug(__PRE_BUNDLED_FILENAME__, "Successfully wrote the accounts file");
 
-    await publishText(accountsPath, JSON.stringify(accounts, null, 2), true);
+    return true;
   } catch (error) {
     log.error(
       __PRE_BUNDLED_FILENAME__, "Failed to write the accounts file:", Errors.prettify(error),
     );
-    throw error;
+
+    return false;
   }
-  log.debug(__PRE_BUNDLED_FILENAME__, "Successfully wrote the accounts file");
+}
+
+async function writeAccountsOrThrow({ accounts, baseDirectory }: AccountWrite): Promise<void> {
+  for (const [index, entry] of accounts.entries()) {
+    if (!Schemas.AccountValidator.Check(entry)) {
+      const details = await Schemas.AccountValidator.Errors(entry);
+
+      throw new Error(`Invalid accounts file entry at index ${index}: ${JSON.stringify(details)}`);
+    }
+  }
+
+  const accountsPath = FileManager.join(
+    baseDirectory ?? FileManager.getBaseDirectory(),
+    FileStructure.Files.Accounts,
+  );
+
+  await publishText(accountsPath, JSON.stringify(accounts, null, 2), true);
 }
 
 export function updateAccounts(
@@ -89,9 +85,11 @@ export function updateAccounts(
     }
 
     try {
-      await persistAccounts({ "accounts": next });
+      await writeAccountsOrThrow({ "accounts": next });
     } catch (error) {
-      throw new Error("Failed to save the updated accounts", { "cause": error });
+      const message = typeof error === "string" ? error : Errors.extract(error).message;
+
+      throw new Error(`Failed to save the updated accounts: ${message}`, { "cause": error });
     }
 
     return next;

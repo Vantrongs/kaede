@@ -12,8 +12,11 @@ export async function getSafeConfigFile(properties?: Partial<{
   try {
     log.debug(__PRE_BUNDLED_FILENAME__, "Getting a config file");
 
-    // Await here to catch errors
-    return await Configs.get(properties);
+    const config = await Configs.get(properties);
+
+    setConfigStoreBlocked(false, properties?.baseDirectory);
+
+    return config;
   } catch (error: unknown) {
     setConfigStoreBlocked(true, properties?.baseDirectory);
     log.error(
