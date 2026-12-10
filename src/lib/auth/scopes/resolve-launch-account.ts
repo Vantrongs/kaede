@@ -17,6 +17,7 @@
  */
 
 import { confirm } from "@tauri-apps/plugin-dialog";
+import { isRef, unref } from "vue";
 
 import { buildLaunchAuth } from "@/lib/auth/scopes/build-launch-auth.ts";
 import { ensureFreshAccount } from "@/lib/auth/scopes/ensure-fresh-account.ts";
@@ -24,15 +25,15 @@ import Configs from "@/lib/configs";
 import { log } from "@/lib/logging/log.ts";
 import { globalStates } from "@/states/global.ts";
 import type { LaunchAuthType } from "@/types/auth/microsoft-auth.type.ts";
-import type { AccountType } from "@/types/configs/account.type.ts";
+import type { AccountType, WrappedAccountsType } from "@/types/configs/account.type.ts";
 
 /**
  * Returning undefined means no instance will be launched
  *
- * @param accounts - an array of accounts to resolve the account from
+ * @param accounts - live accounts or a snapshot of stored accounts
  */
 export async function resolveLaunchAccount(
-  accounts: Array<AccountType>,
+  accounts: Array<AccountType> | WrappedAccountsType,
 ): Promise<{
   "auth"    : LaunchAuthType;
   "accounts": Array<AccountType>;
@@ -41,10 +42,10 @@ export async function resolveLaunchAccount(
 }
 
 export async function resolveAccountAtIndex(
-  accounts: Array<AccountType>,
+  accounts: Array<AccountType> | WrappedAccountsType,
   selectedIndex: number,
 ): ReturnType<typeof resolveLaunchAccount> {
-  const activeAccount: AccountType | undefined = accounts[selectedIndex];
+  const activeAccount: AccountType | undefined = unref(accounts)[selectedIndex];
 
   if (!activeAccount) {
     log.info(
@@ -55,9 +56,9 @@ export async function resolveAccountAtIndex(
     return undefined;
   }
 
-  const { account, status } = await ensureFreshAccount(activeAccount);
+  const result = await ensureFreshAccount(activeAccount);
 
-  if (status === "failed") {
+  if (result.status === "failed") {
     const toContinue: boolean = await confirm(
       "An error happened while refreshing a token for the selected account." +
       "\n" +
@@ -70,34 +71,24 @@ export async function resolveAccountAtIndex(
     }
   }
 
-  if (status !== "refreshed") {
-    return {
-      "auth": buildLaunchAuth(account),
-      accounts,
-    };
-  }
-
-  if (activeAccount.profile.uuid !== account.profile.uuid) {
-    throw new Error("The refreshed account does not match the selected profile");
-  }
-
-  const updatedAccounts = await Configs.updateAccounts(current => {
-    const index = current.findIndex(({ profile }) => profile.uuid === account.profile.uuid);
-
-    if (index === -1) {
+  if (result.status === "refreshed") {
+    if (!result.accounts) {
       return;
     }
 
-    const next = [...current];
+    if (isRef(accounts)) {
+      accounts.value = result.accounts;
+    }
 
-    next[index] = account;
-
-    return next;
-  });
-
-  if (!updatedAccounts.some(({ profile }) => profile.uuid === account.profile.uuid)) {
-    return;
+    return { "auth": buildLaunchAuth(result.account), "accounts": result.accounts };
   }
 
-  return { "auth": buildLaunchAuth(account), "accounts": updatedAccounts };
+  const current = isRef(accounts)
+    ? accounts.value
+    : await Configs.updateAccounts((): undefined => {});
+  const selected = current.find(({ profile }) => profile.uuid === activeAccount.profile.uuid);
+
+  if (selected) {
+    return { "auth": buildLaunchAuth(selected), "accounts": current };
+  }
 }

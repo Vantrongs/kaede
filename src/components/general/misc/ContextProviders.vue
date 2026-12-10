@@ -92,14 +92,7 @@ function createLogSink(instanceId: string): (lines: Array<string>) => void {
 }
 
 async function resolveLaunchAccount(): Promise<LaunchAuthType | undefined> {
-  const resolved: {
-    "auth"    : LaunchAuthType;
-    "accounts": Array<AccountType>;
-  } | undefined = await Auth.resolveLaunchAccount(accounts.value);
-
-  if (resolved !== undefined) {
-    accounts.value = resolved.accounts;
-  }
+  const resolved = await Auth.resolveLaunchAccount(accounts);
 
   return resolved?.auth;
 }

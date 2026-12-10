@@ -22,6 +22,7 @@ import {
 } from "@/lib/auth/scopes/complete-authentication-chain.ts";
 import { decodeJwtPayload } from "@/lib/auth/scopes/decode-jwt-payload.ts";
 import { requestMicrosoftTokens } from "@/lib/auth/scopes/request-microsoft-tokens.ts";
+import Configs from "@/lib/configs";
 import Errors from "@/lib/errors";
 import { log } from "@/lib/logging/log.ts";
 import type {
@@ -29,6 +30,8 @@ import type {
   MicrosoftTokensType,
 } from "@/types/auth/microsoft-auth.type.ts";
 import type { AccountType } from "@/types/configs/account.type.ts";
+
+const pendingRefreshes = (new Map<string, Promise<EnsureFreshResultType>>);
 
 export async function ensureFreshAccount(
   account: AccountType,
@@ -39,6 +42,13 @@ export async function ensureFreshAccount(
       account,
       "status": "fresh",
     };
+  }
+
+  const uuid = account.profile.uuid;
+  const pending = pendingRefreshes.get(uuid);
+
+  if (pending) {
+    return pending;
   }
 
   const payload: Record<string, unknown> | null = decodeJwtPayload(account.msa.token);
@@ -59,24 +69,34 @@ export async function ensureFreshAccount(
     };
   }
 
+  const refresh = refreshAccount(account, account.msa.refreshToken)
+    .finally(() => pendingRefreshes.delete(uuid));
+
+  pendingRefreshes.set(uuid, refresh);
+
+  return refresh;
+}
+
+async function refreshAccount(
+  account: AccountType,
+  refreshToken: string,
+): Promise<EnsureFreshResultType> {
   log.warn(
     __PRE_BUNDLED_FILENAME__,
     `The Minecraft token of '${account.profile.name}' is now refreshing`,
   );
 
+  let refreshed: AccountType;
+
   try {
     const microsoftTokens: MicrosoftTokensType = await requestMicrosoftTokens({
-      "kind"        : "refresh-token",
-      "refreshToken": account.msa.refreshToken,
-    });
-    const refreshed: AccountType = await completeAuthenticationChain({
-      microsoftTokens,
+      "kind": "refresh-token",
+      refreshToken,
     });
 
-    return {
-      "account": refreshed,
-      "status" : "refreshed",
-    };
+    refreshed = await completeAuthenticationChain({
+      microsoftTokens,
+    });
   } catch (error: unknown) {
     log.error(
       __PRE_BUNDLED_FILENAME__,
@@ -89,4 +109,29 @@ export async function ensureFreshAccount(
       "status": "failed",
     };
   }
+
+  if (refreshed.profile.uuid !== account.profile.uuid) {
+    throw new Error("The refreshed account does not match the selected profile");
+  }
+
+  const accounts = await Configs.updateAccounts(current => {
+    const index = current.findIndex(({ profile }) => profile.uuid === account.profile.uuid);
+
+    if (index === -1 || current[index].msa?.refreshToken !== refreshToken) {
+      return;
+    }
+
+    const next = [...current];
+
+    next[index] = refreshed;
+
+    return next;
+  });
+  const stored = accounts.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+  if (stored && stored !== refreshed) {
+    return { "account": stored, "status": "fresh" };
+  }
+
+  return { "account": refreshed, "status": "refreshed", "accounts": stored && accounts };
 }

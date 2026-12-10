@@ -40,8 +40,6 @@ export async function finish({
 }: {
   "baseDirectory": string;
 }): Promise<void> {
-  GlobalInternals.javaMajor = FamousAndOldJavaMajorVersion;
-
   const report: FinalizedType = await invoke("finalize_initialization", {
     baseDirectory,
     "folders"   : Object.values(FileStructure.Folders).map(({ Path }) => Path),

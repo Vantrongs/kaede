@@ -52,24 +52,16 @@ export function declareActionRegistry(): void {
         return handlers.error("Failed to refresh the account");
       }
 
-      if (result.status === "fresh") {
-        return handlers.success();
+      if (result.status === "refreshed") {
+        if (!accounts) {
+          return handlers.error("Missing accounts to update after refresh");
+        }
+        if (!result.accounts) {
+          return handlers.error("The account was removed while refreshing");
+        }
+
+        accounts.value = result.accounts;
       }
-
-      if (!accounts?.value) {
-        return handlers
-          .error("Failed to update stored accounts as received 'accounts' is undefined");
-      }
-
-      accounts.value = accounts.value.map(current => (
-        current.profile.uuid === account.profile.uuid
-          ? result.account
-          : current
-      ));
-
-      await Configs.writeAccounts({
-        "accounts": accounts.value,
-      });
 
       handlers.success();
     },
@@ -100,13 +92,9 @@ export function declareActionRegistry(): void {
         return handlers.reset();
       }
 
-      accounts.value = accounts.value.filter(({ profile }) => (
+      accounts.value = await Configs.updateAccounts(current => current.filter(({ profile }) => (
         profile.uuid !== account.profile.uuid
-      ));
-
-      await Configs.writeAccounts({
-        "accounts": accounts.value,
-      });
+      )));
 
       handlers.success();
     },
