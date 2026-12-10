@@ -16,22 +16,26 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-const fn = () => {};
+import { log } from "@/lib/logging/log.ts";
+
+export const IpcLogError = log.error;
+
+const noop = (): void => {};
 
 export default {
   "log": {
-    "debug"    : fn,
-    "info"     : fn,
-    "warn"     : fn,
-    "error"    : fn,
+    "debug"    : noop,
+    "info"     : noop,
+    "warn"     : noop,
+    "error"    : noop,
     "templates": {
       "hooks": {
         "iterate": {
-          "start"      : fn,
-          "execution"  : fn,
-          "response"   : fn,
-          "no-response": fn,
-          "end"        : fn,
+          "start"      : noop,
+          "execution"  : noop,
+          "response"   : noop,
+          "no-response": noop,
+          "end"        : noop,
         },
       },
     },

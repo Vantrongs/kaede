@@ -1,15 +1,26 @@
 import { expect, test } from "bun:test";
-import { computed, nextTick, shallowRef } from "vue";
+import { computed, nextTick, shallowReactive, shallowRef } from "vue";
 
 import { useLogSearch } from "@/composables/use-log-search.ts";
+import type { LogBuffer } from "@/composables/use-log-stream.ts";
+import { GeneralSettings } from "@/constants/launcher.ts";
 
+import { createLogSink } from "./create-log-sink.ts";
 import { parseLine } from "./parser.ts";
-import { overlaySearch, tokenize } from "./renderer.ts";
+import { lineNumber, lineNumberWidth, overlaySearch, tokenize } from "./renderer.ts";
 
 const columns = {
   "partsShown": { "time": true, "level": false, "target": false, "message": true },
   "partsSize" : { "time": 2, "level": 5, "target": 5 },
 };
+
+test("the gutter fits the cumulative line number and its padding", () => {
+  const rows = [{ "raw": "", "index": 4 }, { "raw": "", "index": 42 }];
+
+  expect(lineNumberWidth([])).toBe("6ch");
+  expect(lineNumberWidth(rows)).toBe("6ch");
+  expect(lineNumberWidth(rows, 1_000_000 - 42)).toBe("9ch");
+});
 
 test("short truncation markers fit their columns", () => {
   const line = parseLine({ "raw": "12:00 | INFO | launcher | message", "index": 0 });
@@ -67,20 +78,51 @@ test("truncation dots are outside the searchable source span", () => {
     .map(segment => [segment.text, segment.state])).toEqual([["1", "current"], ["...", "none"]]);
 });
 
-test("a trim preserves the selected occurrence among identical filtered rows", async () => {
-  const source = ["hit", "miss", "hit", "hit"];
-  const row = (index: number): { "index": number; "raw": string } => (
-    { index, "raw": source[index] }
-  );
-  const lines = shallowRef({ source, "dropped": 0, "list": [row(0), row(2), row(3)] });
-  const { status, utils } = useLogSearch(computed(() => lines.value));
+test("instance trims preserve the selected occurrence and its displayed line number", async () => {
+  const logs = shallowReactive<Record<string, LogBuffer>>({});
+  const append = createLogSink(logs, "instance");
+  const limit = GeneralSettings.Logs.LineLimit;
+  const retained = Math.ceil(limit / 2);
+  const removed = limit + 1 - retained;
+  const initial = Array.from({ "length": limit }, (): string => "miss");
+
+  initial[0] = initial[limit - 3] = initial[limit - 1] = "hit";
+  append(initial);
+  const rows = computed(() => {
+    const { list, dropped } = logs.instance;
+
+    return {
+      "source": list, dropped,
+      "list"  : list.flatMap((raw, index) => (raw === "hit" ? [{ raw, index }] : [])),
+    };
+  });
+  const { status, utils } = useLogSearch(rows);
 
   status.searching = "hit";
   await nextTick();
   utils.goTo(2);
-  source.shift();
-  lines.value = { source, "dropped": 1, "list": [row(1), row(2)] };
+  function selectedLineNumber(): number | "" {
+    const match = status.matches[status.index];
+
+    return lineNumber(rows.value.list[match.lineIndex], rows.value.dropped);
+  }
+
+  expect(logs.instance.dropped).toBe(0);
+  expect(selectedLineNumber()).toBe(limit - 1);
+  append(["miss"]);
   await nextTick();
 
+  expect(logs.instance.dropped).toBe(removed);
+  expect(logs.instance.list).toHaveLength(retained);
   expect(status.index).toBe(1);
+  expect(rows.value.list[1].index).toBe(limit - 1 - removed);
+  expect(selectedLineNumber()).toBe(limit - 1);
+
+  append(Array.from({ "length": removed }, () => "miss"));
+  expect(logs.instance.dropped).toBe(2 * removed);
+  expect(lineNumber(rows.value.list[0], rows.value.dropped)).toBe("");
+
+  createLogSink(logs, "instance")(["fresh launch"]);
+  append(["stale output"]);
+  expect(logs.instance).toEqual({ "list": ["fresh launch"], "dropped": 0 });
 });
