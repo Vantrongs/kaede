@@ -160,7 +160,7 @@ impl Queue {
     fn drain(self: &Arc<Self>, from_wakeup: bool) {
         // Declare the guard before the queue lock: flushing can re-enter dispatch.
         #[cfg(any(windows, target_os = "linux"))]
-        let _batch = crate::ipc_batch::Dispatching::start();
+        let mut batch = None;
         let _drain;
         let mut pending = self.pending.lock().unwrap();
         if from_wakeup {
@@ -175,18 +175,23 @@ impl Queue {
         let mut output_delivered = 0;
         while pending.closed || delivered < MAX_DRAIN_BATCH {
             let action = if let Some(action) = pending.actions.pop_front() {
+                drop(pending);
+                #[cfg(any(windows, target_os = "linux"))]
+                batch.get_or_insert_with(crate::ipc_batch::Dispatching::start);
                 action
             } else if !pending.closed && output_delivered < MAX_OUTPUT_PER_TURN {
                 let Some(output) = pending.output.pop_front() else {
                     break;
                 };
                 output_delivered += 1;
+                drop(pending);
+                #[cfg(any(windows, target_os = "linux"))]
+                drop(batch.take());
                 output
             } else {
                 break;
             };
             delivered += 1;
-            drop(pending);
             run_callback("IPC action", action);
             pending = self.pending.lock().unwrap();
         }
@@ -478,9 +483,13 @@ pub(super) mod tests {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn run_turn(actions: impl IntoIterator<Item = impl FnOnce() + Send + 'static>) {
+    pub(crate) fn run_turn(
+        actions: impl IntoIterator<Item = impl FnOnce() + Send + 'static>,
+        process: impl FnOnce() + Send + 'static,
+    ) {
         let (wake, tasks) = event_queue();
         let queue = Queue::new(wake);
+        queue.push(Lane::Process, process).unwrap();
         for action in actions {
             queue.push(Lane::Control, action).unwrap();
         }

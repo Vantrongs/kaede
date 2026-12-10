@@ -2,7 +2,7 @@
 /// ATTENTION: AI-generated (by Claude Fable 5 on 'max' reasoning)
 ///
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -369,10 +369,10 @@ fn build_command<R: tauri::Runtime>(
 type OutputLine = (&'static str, Result<String, String>);
 
 const PIPE_DRAIN: Duration = Duration::from_millis(200);
-const MAX_POST_EXIT_BYTES: usize = 256 * 1024;
+const MAX_POST_EXIT_BYTES: usize = 1024 * 1024;
 
 struct PostExitDrain {
-    pre_queued: usize,
+    pre_queued: VecDeque<OutputLine>,
     wait_remaining: Duration,
     bytes_remaining: usize,
 }
@@ -391,7 +391,10 @@ impl Drop for PipeWait<'_> {
 
 impl PostExitDrain {
     async fn next(&mut self, lines: &mut mpsc::Receiver<OutputLine>) -> Option<OutputLine> {
-        if self.pre_queued == 0 && self.bytes_remaining == 0 {
+        if let Some(line) = self.pre_queued.pop_front() {
+            return Some(line);
+        }
+        if self.bytes_remaining == 0 {
             lines.close();
             return None;
         }
@@ -419,12 +422,8 @@ impl PostExitDrain {
                 }?
             }
         };
-        if self.pre_queued > 0 {
-            self.pre_queued -= 1;
-        } else {
-            let (Ok(text) | Err(text)) = &line.1;
-            self.bytes_remaining = self.bytes_remaining.saturating_sub(text.len() + 1);
-        }
+        let (Ok(text) | Err(text)) = &line.1;
+        self.bytes_remaining = self.bytes_remaining.saturating_sub(text.len() + 1);
         Some(line)
     }
 }
@@ -476,10 +475,19 @@ impl ProcessOutput {
                     .and_then(|s| s.map_err(|e| e.to_string())),
             );
         }
-        let drain = self.drain.get_or_insert_with(|| PostExitDrain {
-            pre_queued: self.lines.len(),
-            wait_remaining: PIPE_DRAIN,
-            bytes_remaining: MAX_POST_EXIT_BYTES,
+        let drain = self.drain.get_or_insert_with(|| {
+            // A pipe reader can refill each slot as soon as try_recv frees it.
+            let occupied = self.lines.max_capacity() - self.lines.capacity();
+            let mut pre_queued = VecDeque::new();
+            for _ in 0..occupied {
+                let Ok(line) = self.lines.try_recv() else { break };
+                pre_queued.push_back(line);
+            }
+            PostExitDrain {
+                pre_queued,
+                wait_remaining: PIPE_DRAIN,
+                bytes_remaining: MAX_POST_EXIT_BYTES,
+            }
         });
         drain.next(&mut self.lines).await
     }
@@ -718,6 +726,25 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn post_exit_drain_preserves_diagnostic_after_large_pipe_record() {
+        let (tx, lines) = mpsc::channel(1);
+        tx.try_send(("stdout", Ok("ready".into()))).unwrap();
+        let record = "x".repeat(512 * 1024);
+        let trailing = format!("{record}\ndiagnostic\n");
+        read_pipe(std::io::Cursor::new(trailing), tx, "stdout").unwrap();
+        let mut output = ProcessOutput {
+            lines,
+            exit: oneshot::channel().1,
+            status: Some(Ok(ExitStatus::default())),
+            drain: None,
+        };
+        assert_eq!(output.next().await.unwrap().1, Ok("ready".into()));
+        assert_eq!(output.next().await.unwrap().1, Ok(record));
+        assert_eq!(output.next().await.unwrap().1, Ok("diagnostic".into()));
+        assert!(output.next().await.is_none());
     }
 
     #[tokio::test]

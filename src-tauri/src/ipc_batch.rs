@@ -497,21 +497,27 @@ mod tests {
     }
 
     #[test]
-    fn one_turn_flushes_two_replies_for_one_page_together() {
+    fn one_turn_flushes_both_page_replies_before_process_output() {
         let page = Arc::new(Page { id: "same-page".into(), listener: 4002,
             window_label: "test".into(), responses: Weak::new() });
         let (sent, scripts) = std::sync::mpsc::channel();
         let replies = ["[1,true,0]", "[2,false,0]"];
-        crate::ipc_dispatch::tests::run_turn(replies.map(|reply| {
+        let actions = replies.map(|reply| {
             let page = page.clone();
             let sent = sent.clone();
             move || enqueue(&page, |entry| entry.push_item(&page, reply.into(), None), move |page| {
                 let batch = PENDING.lock().unwrap().remove(&page.listener).unwrap();
                 sent.send(delivery_script(&page.id, &batch.items)).unwrap();
             })
-        }));
+        });
+        crate::ipc_dispatch::tests::run_turn(actions, move || {
+            sent.send("process-output".into()).unwrap();
+        });
         let items = replies.map(String::from);
-        assert_eq!(scripts.try_iter().collect::<Vec<_>>(), [delivery_script(&page.id, &items)]);
+        assert_eq!(
+            scripts.try_iter().collect::<Vec<_>>(),
+            [delivery_script(&page.id, &items), "process-output".into()]
+        );
     }
 
     #[test]
