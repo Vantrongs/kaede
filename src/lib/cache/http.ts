@@ -20,22 +20,52 @@ type Reply = {
   "bytes"?      : Uint8Array<ArrayBuffer>;
 };
 
-async function readBody(response: Response, signal?: AbortSignal): Promise<ArrayBuffer> {
-  if (!signal) return response.arrayBuffer();
-  let abort!: () => void;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    abort = (): void => {
-      reject(abortReason(signal));
-      void response.body?.cancel().catch(() => {});
-    };
-  });
+async function readBody(response: Response, signal?: AbortSignal):
+Promise<Uint8Array<ArrayBuffer>> {
+  if (!signal || !response.body) {
+    throwIfAborted(signal);
+    const bytes = new Uint8Array(await response.arrayBuffer());
 
-  signal.addEventListener("abort", abort);
+    throwIfAborted(signal);
+
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const abort = (): void => {
+    void reader.cancel(abortReason(signal)).catch(() => {});
+  };
+  const chunks: Array<Uint8Array> = [];
+  let length = 0;
+
+  signal.addEventListener("abort", abort, { "once": true });
   try {
-    return await Promise.race([aborted, response.arrayBuffer()]);
+    if (signal.aborted) {
+      abort();
+      throw abortReason(signal);
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+
+      throwIfAborted(signal);
+      if (done) break;
+      if (value.byteLength) {
+        chunks.push(value);
+        length += value.byteLength;
+      }
+    }
   } finally {
     signal.removeEventListener("abort", abort);
+    reader.releaseLock();
   }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return bytes;
 }
 
 export async function requestDocument(url: string, headers?: Headers, signal?: AbortSignal):
@@ -54,7 +84,7 @@ Promise<Reply> {
 
     if (response.status === 304) return { response, requestTime, responseTime };
     if (response.ok) {
-      const bytes = new Uint8Array(await readBody(response, signal));
+      const bytes = await readBody(response, signal);
 
       return { response, bytes, requestTime, responseTime };
     }

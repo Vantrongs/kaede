@@ -1,5 +1,5 @@
 import * as fs from "@tauri-apps/plugin-fs";
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
 
 import { cache, encode, Raw, sha } from "./cache-fixture.ts";
 import { cachedMetadata } from "./index.ts";
@@ -33,20 +33,19 @@ test.each(["headers", "body"])("a retry can fetch after abort during %s", async 
   const fetching = Promise.withResolvers<void>();
   const headers = Promise.withResolvers<Response>();
   const reading = Promise.withResolvers<void>();
-  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = mock(async () => {
+    throw new Error("cancel failed");
+  });
   const response = new Response(new ReadableStream<Uint8Array>({
     start(controller): void {
-      stream = controller;
+      controller.enqueue(encode("{"));
     },
-  }));
-  const read = response.arrayBuffer.bind(response);
+    pull(): void {
+      reading.resolve();
+    },
+    cancel,
+  }, { "highWaterMark": 0 }));
 
-  using bodyRead = spyOn(response, "arrayBuffer").mockImplementation(() => {
-    reading.resolve();
-
-    return read();
-  });
-  using cancel = spyOn(response.body!, "cancel");
   c.fetch.mockImplementationOnce(() => {
     fetching.resolve();
 
@@ -57,16 +56,22 @@ test.each(["headers", "body"])("a retry can fetch after abort during %s", async 
   await fetching.promise;
   headers.resolve(response);
   if (phase === "body") await reading.promise;
-  controller.abort();
+  expect(response.body!.locked).toBe(phase === "body");
+  const unhandled = mock();
+
+  process.on("unhandledRejection", unhandled);
   try {
+    controller.abort();
     await expect(cancelled).rejects.toBe(controller.signal.reason);
     expect(cancel).toHaveBeenCalledTimes(1);
-    expect(bodyRead).toHaveBeenCalledTimes(phase === "body" ? 1 : 0);
     const retry = await cachedMetadata(c.request);
 
     expect(retry.bytes).toEqual(encode(Raw));
     expect(c.fetch).toHaveBeenCalledTimes(2);
+    expect(response.body!.locked).toBe(false);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(unhandled).not.toHaveBeenCalled();
   } finally {
-    stream.error(new Error("abandoned body"));
+    process.off("unhandledRejection", unhandled);
   }
 });
