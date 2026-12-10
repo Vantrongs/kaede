@@ -49,24 +49,25 @@ struct Owner {
 }
 
 impl Owner {
-    fn finish(&mut self, published: bool) -> std::io::Result<()> {
+    fn finish(&mut self, published: bool) {
         let Some((identity, marker)) = self.marker.take() else {
-            return Ok(());
+            return;
         };
         let mut transfers = self.stage.transfers.lock().unwrap();
         let transfer = transfers.remove(&identity).unwrap();
         drop(identity);
         let removed = marker.close();
-        transfer.done.send_replace(published && removed.is_ok());
-        removed
+        transfer.done.send_replace(published);
+        drop(transfers);
+        if let Err(error) = removed {
+            log::warn!("Cannot retire download marker: {error}");
+        }
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Err(e) = self.finish(false) {
-            log::error!("Cannot retire download marker: {e}");
-        }
+        self.finish(false);
     }
 }
 
@@ -969,12 +970,10 @@ async fn staged_transfer(
                 .await;
                 let published = result.is_ok();
                 tokio::task::spawn_blocking(move || {
-                    let removed = owner.finish(published);
+                    owner.finish(published);
                     drop((owner, staging));
-                    removed
                 })
                 .await
-                .map_err(DownloadError::other)?
                 .map_err(DownloadError::other)?;
                 return result;
             }
@@ -1533,6 +1532,63 @@ mod tests {
             drop(registration);
             if target.exists() {
                 std::fs::remove_dir(target).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn marker_removal_failure_preserves_the_transfer_result() {
+        for (size, cancel_early) in [(2, false), (3, false), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let staging = StagingDirectory::open(root.path()).unwrap();
+            let path = root.path().join("item");
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let entry = DownloadEntry {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                path: path.display().to_string(),
+                size: Some(size),
+                ..Default::default()
+            };
+            let (flag, mut cancel) = CancelSignal::channel();
+            let progress = Progress::default();
+            let (result, mut waiter) = tokio::join!(
+                download_one(&client, &entry, &progress, &mut cancel),
+                async {
+                    let (socket, _) = accept_request(&listener).await;
+                    let Claim::Waiting { done, .. } = staging
+                        .claim(path.file_name().unwrap(), &entry.validate().unwrap())
+                        .unwrap()
+                    else {
+                        panic!("missing owner")
+                    };
+                    let marker = staging
+                        .directory
+                        .directory
+                        .get()
+                        .unwrap()
+                        .path()
+                        .join("item");
+                    std::fs::remove_file(marker).unwrap();
+                    if cancel_early {
+                        flag.send_replace(true);
+                    } else {
+                        respond(socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    }
+                    done
+                }
+            );
+            waiter.changed().await.unwrap();
+            assert_eq!(*waiter.borrow(), size == 2 && !cancel_early);
+            if cancel_early {
+                assert!(matches!(result, Err(DownloadError::Cancelled)));
+            } else if size == 3 {
+                assert!(matches!(result, Err(DownloadError::Integrity(_))));
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), b"ok");
             }
         }
     }

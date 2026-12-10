@@ -386,11 +386,11 @@ pub fn stage_blob(src: &Path, dst: &Path) -> io::Result<tempfile::TempPath> {
             return Ok(stage.into_temp_path());
         }
     }
-    let stage = crate::file_system::staging_file(parent)?;
+    let mut stage = crate::file_system::staging_file(parent)?;
+    let mut source = fs::File::open(src)?;
     #[cfg(target_os = "linux")]
     let cloned = {
         use std::os::fd::AsRawFd;
-        let source = fs::File::open(src)?;
         const FICLONE: libc::Ioctl = 0x4004_9409;
         // The kernel borrows both open file descriptors for this call.
         unsafe { libc::ioctl(stage.as_file().as_raw_fd(), FICLONE, source.as_raw_fd()) == 0 }
@@ -398,7 +398,7 @@ pub fn stage_blob(src: &Path, dst: &Path) -> io::Result<tempfile::TempPath> {
     #[cfg(not(target_os = "linux"))]
     let cloned = false;
     if !cloned {
-        fs::copy(src, stage.path())?;
+        io::copy(&mut source, stage.as_file_mut())?;
     }
     Ok(stage.into_temp_path())
 }
