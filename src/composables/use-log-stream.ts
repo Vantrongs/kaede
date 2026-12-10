@@ -17,11 +17,13 @@
  */
 
 import { Channel } from "@tauri-apps/api/core";
-import { onMounted, onUnmounted, type ShallowRef, shallowRef, watch } from "vue";
+import { onMounted, type ShallowRef, shallowRef, watch, watchEffect } from "vue";
 
 import { BrowserLogBuffer } from "@/extendable/global-internals.ts";
 import Browser from "@/lib/browser";
+import Errors from "@/lib/errors";
 import Logging from "@/lib/logging";
+import { log } from "@/lib/logging/log.ts";
 
 type LogStreamEventType =
   | { "type": "snapshot"; "data": Array<string> }
@@ -40,35 +42,50 @@ function subscriptionId(): number {
 
 export type LogBuffer = { "list": Array<string>; "dropped"?: number; "revision"?: number };
 
-export function useLogStream(): {
+export function useLogStream(active: () => boolean = () => true): {
   "lines": ShallowRef<LogBuffer>;
 } {
   const isBrowser = Browser.detectIsBrowser();
   const lines = shallowRef<LogBuffer>({ "list": [] });
 
   if (isBrowser) {
-    watch(BrowserLogBuffer, buffer => {
-      lines.value = { ...buffer };
-    }, { "immediate": true });
+    watchEffect(() => {
+      if (active()) {
+        lines.value = { ...BrowserLogBuffer.value };
+      }
+    });
 
     return { lines };
   }
 
-  const id = subscriptionId();
-
-  async function start(): Promise<void> {
+  async function start(id: number): Promise<void> {
     if (id !== activeId) {
       return;
     }
 
     const channel = new Channel<LogStreamEventType>;
     let registered = false;
-    let stopping: Promise<unknown> | undefined;
+    let stopping: Promise<boolean> | undefined;
 
-    function stop(retry = false): void {
-      if (!stopping || retry) {
-        stopping = Promise.all([stopping, Logging.stopStreamingLogs(id)]);
+    async function sendStop(retryOnError = true): Promise<boolean> {
+      try {
+        await Logging.stopStreamingLogs(id);
+
+        return true;
+      } catch (error: unknown) {
+        log.error(
+          __PRE_BUNDLED_FILENAME__, "Stopping the log stream failed:", Errors.prettify(error),
+        );
+
+        // Unmount may be the last request to stop this tail.
+        return retryOnError && stopRunning === stop && sendStop(false);
       }
+    }
+
+    function stop(registeredLate = false): void {
+      stopping = stopping
+        ? stopping.then(stopped => (stopped && !registeredLate) || sendStop())
+        : sendStop();
     }
 
     stopRunning = stop;
@@ -119,18 +136,27 @@ export function useLogStream(): {
   }
 
   onMounted(() => {
-    activeId = id;
-    stopRunning?.();
-    // The legacy backend has one tail slot. Drain its stream and stops before starting another.
-    finished = finished.then(start, start);
+    watch(active, (enabled, _, onCleanup) => {
+      if (!enabled) {
+        return;
+      }
 
-    return finished;
-  });
-  onUnmounted(() => {
-    if (activeId === id) {
-      activeId = undefined;
+      const id = subscriptionId();
+
+      activeId = id;
       stopRunning?.();
-    }
+      onCleanup(() => {
+        if (activeId === id) {
+          activeId = undefined;
+          stopRunning?.();
+        }
+      });
+
+      // The legacy backend has one tail slot. Drain its stream and stops before starting another.
+      finished = finished.then(() => start(id)).catch((error: unknown) => {
+        log.error(__PRE_BUNDLED_FILENAME__, "The log stream failed:", Errors.prettify(error));
+      });
+    }, { "immediate": true });
   });
 
   return { lines };

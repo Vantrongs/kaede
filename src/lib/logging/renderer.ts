@@ -17,6 +17,7 @@
  */
 
 import type { globalStates } from "@/states/global.ts";
+import type { LogLineType } from "@/types/logging/log-line.type.ts";
 import type { LogParsedLineType } from "@/types/logging/log-parsing.type.ts";
 import type { LogRenderSegmentType } from "@/types/logging/log-render.type.ts";
 import type { LogSearchMatchType } from "@/types/logging/log-searching.type.ts";
@@ -27,6 +28,10 @@ type RawToken = {
   "rawStart": number;
   "rawEnd"  : number;
 };
+
+export function lineNumber(row: LogLineType | undefined, dropped = 0): number | "" {
+  return row ? row.index + dropped : "";
+}
 
 function fitToWidth(text: string, width: number): string {
   if (text.length <= width) {

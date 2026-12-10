@@ -38,12 +38,13 @@ import { type LogBuffer, useLogStream } from "@/composables/use-log-stream.ts";
 import { InstanceLogsContextKey } from "@/constants/application.ts";
 import { GeneralSettings } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
+import { lineNumber } from "@/lib/logging/renderer.ts";
 import { globalStates } from "@/states/global.ts";
 
 const instanceLogs = inject<ShallowReactive<Record<string, LogBuffer>>>(InstanceLogsContextKey);
 
 const { styles } = useConfigColors();
-const { lines } = useLogStream();
+const { lines } = useLogStream(() => globalStates.logs.mode === "kaede-launcher");
 const { "height": innerHeight } = useWindowSize();
 
 const scrollBarSize = 17;
@@ -257,11 +258,9 @@ GlobalInternals.logs.filtered = filtered;
               <div
                 :id="`__log-viewer__log-line-number-${index}`"
                 class="w-12 shrink-0 select-none text-center"
-                :style="{
-                  'color': globalStates.ui.widget.secondaryColor || '#D4D4D4',
-                }"
+                :style="{ 'color': globalStates.ui.widget.secondaryColor || '#D4D4D4' }"
               >
-                {{ filtered?.list?.[position + index]?.index }}
+                {{ lineNumber(filtered.list[position + index], filtered.dropped) }}
               </div>
               <template
                 v-for="segment in segments[index]"

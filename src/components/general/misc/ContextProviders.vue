@@ -9,6 +9,7 @@ import {
   shallowRef,
 } from "vue";
 
+import type { LogBuffer } from "@/composables/use-log-stream.ts";
 import {
   AuthOneTimeFetchContextKey,
   AuthStatesContextKey,
@@ -17,13 +18,14 @@ import {
   LaunchInstanceContextKey,
   LaunchStatesContextKey,
 } from "@/constants/application.ts";
-import { GeneralSettings, LaunchStatus } from "@/constants/launcher.ts";
+import { LaunchStatus } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Auth from "@/lib/auth";
 import Errors from "@/lib/errors";
 import Hooks from "@/lib/hooks";
 import Instances from "@/lib/instances";
 import Launcher from "@/lib/launcher";
+import { createLogSink } from "@/lib/logging/create-log-sink.ts";
 import { log } from "@/lib/logging/log.ts";
 import { rehydrateProcesses } from "@/lib/processes/core.ts";
 import Watchers from "@/lib/watchers";
@@ -46,7 +48,7 @@ const providedAccounts = inject<Array<AccountType>>(AuthOneTimeFetchContextKey) 
 
 const accounts = shallowRef<Array<AccountType>>(providedAccounts);
 const launches = reactive<Record<string, LauncherStatusesType>>({});
-const logs = shallowReactive<Record<string, { "list": Array<string> }>>({});
+const logs = shallowReactive<Record<string, LogBuffer>>({});
 
 const childProcesses: Record<string, MinecraftProcessType> = {};
 
@@ -63,32 +65,6 @@ function onClose(instanceId: string): void {
     globalStates.logs.show = true;
     globalStates.logs.mode = instanceId;
   }
-}
-
-function createLogSink(instanceId: string): (lines: Array<string>) => void {
-  const stored: Array<string> = [];
-
-  // Overwrite the previous launch logs
-  logs[instanceId] = { "list": stored };
-
-  const lineLimit: number = GeneralSettings.Logs.LineLimit;
-
-  return (lines: Array<string>): void => {
-    if (logs[instanceId]?.list !== stored) {
-      return;
-    }
-
-    for (const line of lines) {
-      stored.push(line);
-    }
-
-    // Keeps the newest half of logs
-    if (stored.length > lineLimit) {
-      stored.splice(0, stored.length - Math.ceil(lineLimit / 2));
-    }
-
-    logs[instanceId] = { "list": stored };
-  };
 }
 
 async function resolveLaunchAccount(): Promise<LaunchAuthType | undefined> {
@@ -148,7 +124,7 @@ async function launchInstance(instanceId?: string, options?: Partial<{
   statuses.current = LaunchStatus.General.Starting;
 
   try {
-    const onInput = createLogSink(instanceId);
+    const onInput = createLogSink(logs, instanceId);
 
     const [javaMajor, account]: [number, LaunchAuthType | undefined] =
       await Promise.all([getJavaMajor(options?.javaPath), resolveLaunchAccount()]);
@@ -253,7 +229,7 @@ async function rehydrateLaunchedInstances(): Promise<void> {
       };
 
       return {
-        "onOutput": createLogSink(instanceId),
+        "onOutput": createLogSink(logs, instanceId),
         "onExit"  : (payload): void => {
           onClose(instanceId);
           Hooks.catchAsyncVoidHooks({
@@ -314,7 +290,7 @@ provide<WrappedAccountsType>(AuthStatesContextKey, accounts);
  */
 provide<WrappedInstanceLauncherStatusesType>(LaunchStatesContextKey, launches);
 
-provide<ShallowReactive<Record<string, { "list": Array<string> }>>>(InstanceLogsContextKey, logs);
+provide<ShallowReactive<Record<string, LogBuffer>>>(InstanceLogsContextKey, logs);
 provide<LaunchContextType>(LaunchInstanceContextKey, launchInstance);
 provide<(instanceId: string) => Promise<void>>(CloseInstanceContextKey, closeInstance);
 
