@@ -2,7 +2,7 @@
 /// ATTENTION: AI-generated (by Claude Fable 5 on 'max' reasoning)
 ///
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -53,7 +53,7 @@ pub struct SpawnSpec {
 }
 
 struct ProcessEntry {
-    token: String,
+    pid: u32,
     kind: String,
     meta: Value,
     child: Arc<SharedChild>,
@@ -61,7 +61,7 @@ struct ProcessEntry {
 }
 
 #[derive(Default)]
-pub struct ProcessRegistry(Mutex<HashMap<u32, ProcessEntry>>);
+pub struct ProcessRegistry(Mutex<HashMap<String, ProcessEntry>>);
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -140,29 +140,10 @@ pub async fn spawn_process(
 ) -> Result<ProcessDto, String> {
     let command = build_command(&app, spec.program, spec.args, spec.cwd, spec.env)?;
     let (launch, stdin, output) = start_process(command.into(), Drain::Managed).await?;
-    let child = launch.transfer();
-    let pid = child.id();
-
-    let dto = ProcessDto {
-        token: spec.token.clone(),
-        pid,
-        kind: spec.kind.clone(),
-        meta: spec.meta.clone(),
-    };
-
-    registry.0.lock().unwrap().insert(
-        pid,
-        ProcessEntry {
-            token: spec.token.clone(),
-            kind: spec.kind,
-            meta: spec.meta,
-            child,
-            stdin,
-        },
-    );
-
     let token = spec.token;
-    let kind = dto.kind.clone();
+    let kind = spec.kind;
+    let dto = registry.register(&token, &kind, spec.meta, launch, stdin)?;
+    let pid = dto.pid;
     tauri::async_runtime::spawn(async move {
         monitor(
             output,
@@ -265,12 +246,7 @@ pub fn list_processes(registry: State<'_, ProcessRegistry>) -> Vec<ProcessDto> {
         .lock()
         .unwrap()
         .iter()
-        .map(|(pid, e)| ProcessDto {
-            token: e.token.clone(),
-            pid: *pid,
-            kind: e.kind.clone(),
-            meta: e.meta.clone(),
-        })
+        .map(|(token, entry)| entry.dto(token))
         .collect()
 }
 
@@ -586,12 +562,13 @@ mod pipes {
         let event = event(true)?;
         let mut operation: OVERLAPPED = unsafe { std::mem::zeroed() };
         operation.hEvent = event.as_raw_handle();
-        if unsafe { ConnectNamedPipe(server.as_raw_handle(), &mut operation) } == 0 {
+        let operation = std::ptr::addr_of_mut!(operation);
+        if unsafe { ConnectNamedPipe(server.as_raw_handle(), operation) } == 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(code) if code == ERROR_PIPE_CONNECTED as i32 => (),
                 Some(code) if code == ERROR_IO_PENDING as i32 => {
-                    finish_overlapped(server.as_raw_handle(), &mut operation, false)?;
+                    finish_overlapped(server.as_raw_handle(), operation, false)?;
                 }
                 _ => return Err(err),
             }
@@ -659,8 +636,14 @@ mod pipes {
             operation.hEvent = handles[0];
             let operation = std::ptr::addr_of_mut!(operation);
             let size = bytes.len().min(u32::MAX as usize) as u32;
-            let mut written = 0;
-            let issued = unsafe { WriteFile(pipe, bytes.as_ptr(), size, &mut written, operation) };
+            // Win7 requires a byte-count pointer even for overlapped I/O. Later targets use NULL.
+            #[cfg(target_vendor = "win7")]
+            let mut written = 0u32;
+            #[cfg(target_vendor = "win7")]
+            let count = std::ptr::addr_of_mut!(written);
+            #[cfg(not(target_vendor = "win7"))]
+            let count = null_mut();
+            let issued = unsafe { WriteFile(pipe, bytes.as_ptr(), size, count, operation) };
             let mut wait_error = None;
             let mut cancel = false;
             if issued == 0 {
@@ -729,6 +712,9 @@ mod pipes {
         event: OwnedHandle,
         operation: Box<UnsafeCell<OVERLAPPED>>,
         buffer: Box<UnsafeCell<[u8; READ_BUFFER]>>,
+        // Win7 requires stable byte-count storage until the pending read completes.
+        #[cfg(target_vendor = "win7")]
+        read_count: Box<UnsafeCell<u32>>,
         pending: bool,
         parser: LineParser,
         outbox: VecDeque<OutputLine>,
@@ -742,6 +728,8 @@ mod pipes {
                 event,
                 operation: Box::new(UnsafeCell::new(unsafe { std::mem::zeroed() })),
                 buffer: Box::new(UnsafeCell::new([0; READ_BUFFER])),
+                #[cfg(target_vendor = "win7")]
+                read_count: Box::new(UnsafeCell::new(0)),
                 pending: false,
                 parser: LineParser::new(drain),
                 outbox: VecDeque::new(),
@@ -801,12 +789,16 @@ mod pipes {
             let mut operation: OVERLAPPED = unsafe { std::mem::zeroed() };
             operation.hEvent = self.event.as_raw_handle();
             *self.operation.get_mut() = operation;
+            #[cfg(target_vendor = "win7")]
+            let count = self.read_count.get();
+            #[cfg(not(target_vendor = "win7"))]
+            let count = null_mut();
             let issued = unsafe {
                 ReadFile(
                     handle,
                     self.buffer.get().cast(),
                     READ_BUFFER as u32,
-                    &mut 0,
+                    count,
                     self.operation.get(),
                 )
             };
@@ -1458,18 +1450,62 @@ async fn read_records(
     }
 }
 
+impl ProcessEntry {
+    fn dto(&self, token: &str) -> ProcessDto {
+        ProcessDto {
+            token: token.to_owned(),
+            pid: self.pid,
+            kind: self.kind.clone(),
+            meta: self.meta.clone(),
+        }
+    }
+}
+
 impl ProcessRegistry {
+    fn register(
+        &self,
+        token: &str,
+        kind: &str,
+        meta: Value,
+        launch: LaunchGuard,
+        stdin: ProcessInput,
+    ) -> Result<ProcessDto, String> {
+        let mut processes = self.0.lock().unwrap();
+        let Entry::Vacant(slot) = processes.entry(token.to_owned()) else {
+            return Err(format!("process token {token} is already registered"));
+        };
+        let child = launch.transfer();
+        let entry = slot.insert(ProcessEntry {
+            pid: child.id(),
+            kind: kind.to_owned(),
+            meta,
+            child,
+            stdin,
+        });
+        Ok(entry.dto(token))
+    }
+
     fn lookup<T>(
         &self,
         pid: u32,
         token: Option<&str>,
         select: impl FnOnce(&ProcessEntry) -> T,
     ) -> Result<T, String> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&pid)
-            .filter(|entry| token.is_none() || token == Some(entry.token.as_str()))
+        let processes = self.0.lock().unwrap();
+        let entry = match token {
+            Some(token) => processes.get(token).filter(|entry| entry.pid == pid),
+            None => {
+                let mut matches = processes.values().filter(|entry| entry.pid == pid);
+                let first = matches.next();
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "multiple managed processes with pid {pid}; supply a token"
+                    ));
+                }
+                first
+            }
+        };
+        entry
             .map(select)
             .ok_or_else(|| format!("no managed process with pid {pid}"))
     }
@@ -1492,11 +1528,8 @@ impl ProcessRegistry {
 
     fn remove_exited(&self, pid: u32, token: &str) {
         let mut processes = self.0.lock().unwrap();
-        if processes
-            .get(&pid)
-            .is_some_and(|entry| entry.token == token)
-        {
-            processes.remove(&pid);
+        if processes.get(token).is_some_and(|entry| entry.pid == pid) {
+            processes.remove(token);
         }
     }
 }
@@ -1772,21 +1805,13 @@ mod tests {
         let (launch, stdin, output) = start_process(cmd, Drain::Managed).await.unwrap();
         stdin.clone().write(vec![42]).await.unwrap();
         let writer = Arc::downgrade(&stdin.pipe);
-        let child = launch.transfer();
-        let pid = child.id();
         let registry = ProcessRegistry::default();
-        registry.0.lock().unwrap().insert(
-            pid,
-            ProcessEntry {
-                token: "current".into(),
-                kind: "test".into(),
-                meta: Value::Null,
-                stdin,
-                child,
-            },
-        );
+        let pid = registry
+            .register("current", "test", Value::Null, launch, stdin)
+            .unwrap()
+            .pid;
         registry.remove_exited(pid, "older");
-        assert!(registry.0.lock().unwrap().contains_key(&pid));
+        assert!(registry.0.lock().unwrap().contains_key("current"));
 
         timeout(Duration::from_secs(10), async {
             let (mut direct, _) = listener.accept().await.unwrap();
@@ -2000,49 +2025,95 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_handles_cannot_write_to_or_kill_the_current_process() {
+    async fn recycled_pid_keeps_writes_kills_and_removals_scoped_to_the_token() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let mut cmd = fixture("grandchild");
-        cmd.env(
-            "KAEDE_TEST_CONTROL",
-            listener.local_addr().unwrap().to_string(),
-        );
-        let (launch, stdin, _output) = start_process(cmd, Drain::Managed).await.unwrap();
-        let child = launch.transfer();
-        let pid = child.id();
         let registry = ProcessRegistry::default();
-        let absent = registry.kill(pid, Some("current")).unwrap_err();
-        registry.0.lock().unwrap().insert(
-            pid,
-            ProcessEntry {
-                token: "current".into(),
-                kind: "test".into(),
-                meta: Value::Null,
-                stdin,
-                child,
-            },
-        );
-
-        timeout(Duration::from_secs(5), async {
-            let (mut control, _) = listener.accept().await.unwrap();
-            assert_eq!(registry.kill(pid, Some("stale")), Err(absent.clone()));
-            assert_eq!(
-                registry
-                    .write(pid, Some("stale"), StdinData::Bytes(vec![1]))
-                    .await,
-                Err(absent),
-            );
+        timeout(Duration::from_secs(10), async {
+            let start = || async {
+                let mut cmd = fixture("grandchild");
+                cmd.env(
+                    "KAEDE_TEST_CONTROL",
+                    listener.local_addr().unwrap().to_string(),
+                );
+                let (launch, stdin, _output) = start_process(cmd, Drain::Managed).await.unwrap();
+                let (control, _) = listener.accept().await.unwrap();
+                (launch, stdin, control)
+            };
+            let (launch, stdin, mut older) = start().await;
             registry
-                .write(pid, Some("current"), StdinData::Bytes(vec![2]))
-                .await
+                .register("older", "test", Value::Null, launch, stdin)
                 .unwrap();
-            control.write_all(b"i").await.unwrap();
-            assert_eq!(control.read_u8().await.unwrap(), 2);
-            registry.kill(pid, Some("current")).unwrap();
-            wait_peer_closed(&mut control).await;
+            let (launch, stdin, mut newer) = start().await;
+            let pid = launch.0.as_ref().unwrap().id();
+            let absent = registry.kill(pid, Some("older")).unwrap_err();
+            // The older entry still has this PID when the OS hands it to the newer child.
+            registry.0.lock().unwrap().get_mut("older").unwrap().pid = pid;
+            registry
+                .register("newer", "test", Value::Null, launch, stdin)
+                .unwrap();
+            assert_eq!(registry.0.lock().unwrap().len(), 2);
+
+            for (wrong_pid, token) in [(pid, "stale"), (pid + 1, "newer")] {
+                let missing = format!("no managed process with pid {wrong_pid}");
+                assert_eq!(registry.kill(wrong_pid, Some(token)), Err(missing.clone()));
+                assert_eq!(
+                    registry
+                        .write(wrong_pid, Some(token), StdinData::Bytes(vec![0]))
+                        .await,
+                    Err(missing)
+                );
+                registry.remove_exited(wrong_pid, token);
+            }
+            assert!(registry.kill(pid, None).is_err());
+            assert!(registry
+                .write(pid, None, StdinData::Bytes(vec![0]))
+                .await
+                .is_err());
+            for (token, byte) in [("older", 1), ("newer", 2)] {
+                registry
+                    .write(pid, Some(token), StdinData::Bytes(vec![byte]))
+                    .await
+                    .unwrap();
+            }
+            older.write_all(b"i").await.unwrap();
+            assert_eq!(older.read_u8().await.unwrap(), 1);
+            registry.kill(pid, Some("older")).unwrap();
+            wait_peer_closed(&mut older).await;
+            registry.remove_exited(pid, "older");
+            assert_eq!(registry.kill(pid, Some("older")), Err(absent));
+            newer.write_all(b"i").await.unwrap();
+            assert_eq!(newer.read_u8().await.unwrap(), 2);
+            registry.kill(pid, None).unwrap();
+            wait_peer_closed(&mut newer).await;
+            registry.remove_exited(pid, "newer");
+            assert!(registry.0.lock().unwrap().is_empty());
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_token_reaps_the_rejected_child_and_preserves_the_original() {
+        let registry = ProcessRegistry::default();
+        let (original, listener) = abandoned_fixture().await;
+        let (launch, stdin, _output) = start_process(original, Drain::Managed).await.unwrap();
+        let original = registry
+            .register("same", "test", Value::Null, launch, stdin)
+            .unwrap();
+
+        let (duplicate, other_listener) = abandoned_fixture().await;
+        let (launch, stdin, _other_output) =
+            start_process(duplicate, Drain::Managed).await.unwrap();
+        assert_child_reaped(other_listener, || {
+            assert!(registry
+                .register("same", "test", Value::Null, launch, stdin)
+                .is_err());
+        })
+        .await;
+        assert_child_reaped(listener, || {
+            registry.kill(original.pid, Some("same")).unwrap()
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2063,19 +2134,11 @@ mod tests {
         .unwrap();
         let mut bytes = vec![0; 8 << 20];
         bytes[0] = 73;
-        let child = launch.transfer();
-        let pid = child.id();
         let registry = ProcessRegistry::default();
-        registry.0.lock().unwrap().insert(
-            pid,
-            ProcessEntry {
-                token: "current".into(),
-                kind: "test".into(),
-                meta: Value::Null,
-                stdin: stdin.clone(),
-                child,
-            },
-        );
+        let pid = registry
+            .register("current", "test", Value::Null, launch, stdin.clone())
+            .unwrap()
+            .pid;
         let writer = Arc::downgrade(&stdin.pipe);
         grandchild.write_all(b"i").await.unwrap();
         let mut write = Box::pin(stdin.write(bytes));
