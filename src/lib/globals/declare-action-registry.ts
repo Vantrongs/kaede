@@ -26,6 +26,7 @@ import FileStructure from "@/constants/file-structure.ts";
 import { ActionRegistry } from "@/extendable/action-registry.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Auth from "@/lib/auth";
+import { publishRefreshedAccount } from "@/lib/auth/scopes/publish-refreshed-account.ts";
 import Configs from "@/lib/configs";
 import Errors from "@/lib/errors";
 import FileManager from "@/lib/file-manager";
@@ -56,11 +57,9 @@ export function declareActionRegistry(): void {
         if (!accounts) {
           return handlers.error("Missing accounts to update after refresh");
         }
-        if (!result.accounts) {
+        if (!result.accounts || !publishRefreshedAccount(accounts, result.account)) {
           return handlers.error("The account was removed while refreshing");
         }
-
-        accounts.value = result.accounts;
       }
 
       handlers.success();

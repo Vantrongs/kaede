@@ -19,7 +19,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
 import FileStructure from "@/constants/file-structure.ts";
-import { FamousAndOldJavaMajorVersion } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import { log } from "@/lib/logging/log.ts";
 
@@ -46,7 +45,9 @@ export async function finish({
     "javaBinary": "java",
   });
 
-  GlobalInternals.javaMajor = report.javaMajor ?? FamousAndOldJavaMajorVersion;
+  if (report.javaMajor !== null) {
+    GlobalInternals.javaMajor = report.javaMajor;
+  }
 
   log.info(
     __PRE_BUNDLED_FILENAME__,

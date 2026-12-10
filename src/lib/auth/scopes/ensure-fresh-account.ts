@@ -44,9 +44,6 @@ export async function ensureFreshAccount(
     };
   }
 
-  const uuid = account.profile.uuid;
-  const pending = pendingRefreshes.get(uuid);
-
   const payload: Record<string, unknown> | null = decodeJwtPayload(account.msa.token);
   const expiration: number = typeof payload?.exp === "number"
     ? payload.exp * 1000
@@ -59,12 +56,11 @@ export async function ensureFreshAccount(
       `The Minecraft token of '${account.profile.name}' is still fresh`,
     );
 
-    const fresh = { account, "status": "fresh" } as const;
-
-    return pending
-      ? pending.then(result => (result.status === "failed" ? fresh : result), () => fresh)
-      : fresh;
+    return { account, "status": "fresh" };
   }
+
+  const uuid = account.profile.uuid;
+  const pending = pendingRefreshes.get(uuid);
 
   if (pending) {
     return pending;
@@ -89,18 +85,19 @@ async function refreshAccount(
 
   const originalSkin = { ...account.skin };
 
-  // A previous attempt may have saved a rotated refresh token before Minecraft auth failed.
-  const snapshot = await Configs.updateAccounts((): undefined => {});
-  const stored = snapshot.find(({ profile }) => profile.uuid === account.profile.uuid);
-
-  const refreshToken = stored?.msa?.token === credentials.token
-    ? stored.msa.refreshToken
-    : credentials.refreshToken;
-
+  let refreshToken = credentials.refreshToken;
   let microsoftTokens: MicrosoftTokensType | undefined;
   let refreshed: AccountType;
 
   try {
+    // A previous attempt may have saved a rotated refresh token before Minecraft auth failed.
+    const snapshot = await Configs.updateAccounts((): undefined => {});
+    const stored = snapshot.find(({ profile }) => profile.uuid === account.profile.uuid);
+
+    if (stored?.msa?.token === credentials.token) {
+      refreshToken = stored.msa.refreshToken;
+    }
+
     microsoftTokens = await requestMicrosoftTokens({
       "kind": "refresh-token",
       refreshToken,

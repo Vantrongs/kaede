@@ -25,3 +25,17 @@ test("the default Java major stays unknown until initialization reports it", asy
     delete GlobalInternals.javaMajor;
   }
 });
+
+test("an unresolved startup probe leaves the default Java major unknown", async () => {
+  using invoke = spyOn(core, "invoke").mockResolvedValue({
+    "createdDirectories": [], "javaMajor": null, "javaMajorSource": "unresolved",
+  });
+
+  try {
+    await finish({ "baseDirectory": "/launcher" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(GlobalInternals.javaMajor).toBeUndefined();
+  } finally {
+    delete GlobalInternals.javaMajor;
+  }
+});

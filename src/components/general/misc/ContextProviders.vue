@@ -20,6 +20,7 @@ import {
 import { GeneralSettings, LaunchStatus } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Auth from "@/lib/auth";
+import { publishRefreshedAccount } from "@/lib/auth/scopes/publish-refreshed-account.ts";
 import Errors from "@/lib/errors";
 import Hooks from "@/lib/hooks";
 import Instances from "@/lib/instances";
@@ -92,16 +93,15 @@ function createLogSink(instanceId: string): (lines: Array<string>) => void {
 }
 
 async function resolveLaunchAccount(): Promise<LaunchAuthType | undefined> {
-  const selectedUuid = accounts.value[globalStates.selected.account]?.profile.uuid;
   const resolved = await Auth.resolveLaunchAccount(accounts.value);
 
-  if (resolved?.accounts) {
-    accounts.value = resolved.accounts;
+  const refreshed = resolved?.accounts?.find(({ profile }) => profile.uuid === resolved.auth.uuid);
+
+  if (refreshed) {
+    publishRefreshedAccount(accounts, refreshed);
   }
 
-  if (resolved && accounts.value.some(({ profile }) => profile.uuid === selectedUuid)) {
-    return resolved.auth;
-  }
+  return resolved?.auth;
 }
 
 async function launchInstance(instanceId?: string, options?: Partial<{
@@ -144,9 +144,10 @@ async function launchInstance(instanceId?: string, options?: Partial<{
     const major = effectiveJava === "java" && GlobalInternals.javaMajor !== undefined
       ? GlobalInternals.javaMajor
       : Launcher.fetchJavaMajor(effectiveJava);
+    const selectedUuid = accounts.value[globalStates.selected.account]?.profile.uuid;
     const [javaMajor, account] = await Promise.all([major, resolveLaunchAccount()]);
 
-    if (!account) {
+    if (!account || !accounts.value.some(({ profile }) => profile.uuid === selectedUuid)) {
       statuses.launching = 0;
       statuses.current = LaunchStatus.General.Aborted;
 

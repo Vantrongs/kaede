@@ -125,6 +125,14 @@ test("Continue returns only auth while the live accounts change", async () => {
   expect(read).toHaveBeenCalledTimes(1);
   expect(request).toHaveBeenCalledTimes(1);
   expect(confirm).toHaveBeenCalledTimes(1);
+
+  read.mockRejectedValue(new Error("unreadable accounts"));
+  expect(await ensureFreshAccount(selected)).toEqual({ "account": selected, "status": "failed" });
+  const continued = await resolveAccountAtIndex(accounts.value, 1);
+
+  expect(continued?.auth.uuid).toBe("selected");
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(request).toHaveBeenCalledTimes(1);
 });
 
 test("an ephemeral offline account launches from an array without storage", async () => {
@@ -194,28 +202,31 @@ test("a failed refresh releases the UUID for a later retry", async () => {
   expect(write).toHaveBeenCalledTimes(1);
 });
 
-test("a fresh launch survives both a failed forced refresh and a rejected write", async () => {
+test("a fresh launch proceeds during a stalled forced refresh or rejected write", async () => {
   const payload = btoa(JSON.stringify({ "exp": (Date.now() / 1000) + 3600 }));
   const account = {
     ...microsoftProfile("a"),
     "msa": { "token": `header.${payload}.signature`, "refreshToken": "a" },
   };
 
+  const stalled = Promise.withResolvers<typeof microsoftTokens>();
+
   using read = spyOn(reads, "getAccounts").mockResolvedValue([account]);
   using request = spyOn(tokens, "requestMicrosoftTokens")
-    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValueOnce(stalled.promise)
     .mockResolvedValue(microsoftTokens);
   using complete = spyOn(chain, "completeAuthenticationChain").mockResolvedValue(account);
   using write = spyOn(fs, "writeTextFile").mockRejectedValue(new Error("disk full"));
   using confirm = spyOn(dialog, "confirm").mockResolvedValue(false);
 
   const first = ensureFreshAccount(account, true);
-  const launching = resolveAccountAtIndex([account], 0);
+  const launching = resolveAccountAtIndex([account], 0).then(result => result?.auth.token);
 
-  const [failed, launched] = await Promise.all([first, launching]);
+  const launched = await Promise.race([launching, Bun.sleep(0)]);
 
-  expect(failed.status).toBe("failed");
-  expect(launched?.auth.token).toBe(account.msa.token);
+  stalled.reject(new Error("offline"));
+  await expect(first).resolves.toMatchObject({ "status": "failed" });
+  expect(launched).toBe(account.msa.token);
 
   const second = ensureFreshAccount(account, true);
   const retry = resolveAccountAtIndex([account], 0);
