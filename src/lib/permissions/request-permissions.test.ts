@@ -1,17 +1,15 @@
 import { expect, mock, test } from "bun:test";
 import { nextTick, reactive, toRaw, watch } from "vue";
 
-import { readGrant, writeGrant } from "./grant-store.ts";
+import { declareTestGlobalStates } from "@/__mocks__/declare-global-states.ts";
+
+import { grantStaticPermissions } from "./grant-static-permissions.ts";
+import { type GrantSettings, normalizeGrantStore, readGrant, writeGrant } from "./grant-store.ts";
 import { PermissionService } from "./request-permissions.ts";
 
 const firstHash = "a".repeat(64);
 const secondHash = "b".repeat(64);
 const key = `artifact/${firstHash}`;
-
-const extensions = { "permissions": {} as unknown };
-
-mock.module("@/states/global.ts", () => ({ "globalStates": { extensions } }));
-const { grantStaticPermissions } = await import("./grant-static-permissions.ts");
 
 for (const corrupt of [null, [], "bad"]) {
   test(`saves prompt answers with corrupt permissions (${JSON.stringify(corrupt)})`, async () => {
@@ -32,7 +30,9 @@ for (const corrupt of [null, [], "bad"]) {
     }
   });
 
-  test(`persists static grants despite corrupt permissions (${JSON.stringify(corrupt)})`, () => {
+  test(`repairs corrupt permissions for static grants (${JSON.stringify(corrupt)})`, async () => {
+    const { extensions }: { "extensions": GrantSettings } = await declareTestGlobalStates();
+
     for (const permissions of [corrupt, { [key]: corrupt }]) {
       extensions.permissions = permissions;
       const needsHarden = typeof harden === "undefined";
@@ -71,9 +71,14 @@ test("inherited artifact buckets and permission decisions never authorize a requ
   }
 });
 
-test("a ref-shaped decision prompts and persists the answer through the deep watcher", async () => {
+test("the first prompt answer repairs sibling grants and fires the deep watcher", async () => {
+  const sibling = `artifact/${secondHash}`;
   const settings = reactive({
-    "permissions": { [key]: { "log::read": { "__v_isRef": true, "value": true } } },
+    "permissions": {
+      [key]    : { "log::read": { "__v_isRef": true, "value": true } },
+      [sibling]: { "__v_isRef": true, "time::date": true, "log::read": false },
+      "other"  : { "__v_skip": true, "log::read": true },
+    },
   });
   const saved = mock();
   const stop = watch(() => settings, saved, { "deep": true });
@@ -87,10 +92,50 @@ test("a ref-shaped decision prompts and persists the answer through the deep wat
     expect(service.answer(service.prompt.value!.id, false)).toBe(true);
     expect(await request).toEqual([false]);
     await nextTick();
-    expect(toRaw(settings).permissions).toHaveProperty([key, "log::read"], false);
+    const serialized = JSON.stringify(settings);
+
+    expect(JSON.parse(serialized)).toStrictEqual({
+      "permissions": {
+        [key]    : { "log::read": false },
+        [sibling]: { "time::date": true, "log::read": false },
+        "other"  : { "log::read": true },
+      },
+    });
     expect(saved).toHaveBeenCalledTimes(1);
   } finally {
     stop();
+  }
+});
+
+test("grant reads ignore a raw marker on settings and accessors inside the store", () => {
+  const settings = {
+    "__v_raw"    : { "permissions": { [key]: { "log::read": true } } },
+    "permissions": {},
+  };
+
+  expect(readGrant(settings, key, "log::read")).toBeUndefined();
+  const accessor = {
+    get "log::read"(): boolean {
+      throw new Error("grant getter invoked");
+    },
+    "time::date": false,
+  };
+  const store = { [key]: accessor };
+
+  expect(readGrant({ "permissions": store }, key, "log::read")).toBeUndefined();
+  expect(normalizeGrantStore(store)).toStrictEqual({ [key]: { "time::date": false } });
+});
+
+test("reserved keys cannot read or write grants", () => {
+  for (const reserved of ["__proto__", "__v_future", "__isVue"]) {
+    const settings = {
+      "permissions": { [reserved]: { "log::read": true }, [key]: { [reserved]: true } },
+    };
+
+    expect(readGrant(settings, reserved, "log::read")).toBeUndefined();
+    expect(readGrant(settings, key, reserved)).toBeUndefined();
+    expect(() => writeGrant(settings, reserved, "log::read", true)).toThrow(TypeError);
+    expect(() => writeGrant(settings, key, reserved, true)).toThrow(TypeError);
   }
 });
 

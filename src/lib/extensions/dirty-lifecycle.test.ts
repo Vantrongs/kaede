@@ -1,15 +1,13 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { beforeEach, expect, mock, spyOn, test } from "bun:test";
 
-import { log } from "@/lib/logging/log.ts";
+import { declareTestGlobalStates } from "@/__mocks__/declare-global-states.ts";
 import { extensionStates } from "@/states/extension.ts";
 import type { ExtensionType } from "@/types/extensions/extension.type.ts";
 
-mock.module("@/states/global.ts", () => ({
-  "globalStates": { "extensions": { "enabled": true } },
-}));
 mock.module("@/lib/extensions/run-in-unrestricted.ts", () => ({ "runInUnrestricted": mock() }));
 mock.module("@/lib/extensions/sandbox/run-in-sandbox.ts", () => ({ "runInSandbox": mock() }));
 
+const { log } = await import("@/lib/logging/log.ts");
 const { startExtensionSession, setExtensionEnabled } = await import("./dirty-lifecycle.ts");
 
 const extension: ExtensionType = {
@@ -28,6 +26,12 @@ const extension: ExtensionType = {
     "languages" : [],
   },
 };
+
+beforeEach(async () => {
+  const states = await declareTestGlobalStates();
+
+  states.extensions.enabled = true;
+});
 
 test.each(["disable", "afterDisable"] as const)("logs %s failure and re-enables", async hook => {
   const setting = { "enabled": false };
@@ -73,13 +77,26 @@ test.each(["disable", "afterDisable"] as const)("logs %s failure and re-enables"
 });
 
 test("a rejected operation lets the next queued operation run", async () => {
-  const failed = setExtensionEnabled(extension, "restore", {
-    get "enabled"(): boolean {
-      throw new Error("unreadable setting");
-    },
-  });
-  const queued = setExtensionEnabled(extension, false);
+  const setting = { "enabled": true };
+  const api = { "enable": mock(), "disable": mock(), "afterDisable": mock() };
+  const endSession = startExtensionSession();
 
-  await expect(failed).rejects.toThrow("unreadable setting");
-  await expect(queued).resolves.toBeUndefined();
+  extensionStates.executed.push({ extension, api });
+  try {
+    await setExtensionEnabled(extension, true, setting);
+    const failed = setExtensionEnabled(extension, "restore", {
+      get "enabled"(): boolean {
+        throw new Error("unreadable setting");
+      },
+    });
+    const queued = setExtensionEnabled(extension, false, setting);
+
+    await expect(failed).rejects.toThrow("unreadable setting");
+    await queued;
+    expect(api.disable).toHaveBeenCalledTimes(1);
+    expect(setting.enabled).toBe(false);
+  } finally {
+    endSession();
+    await setExtensionEnabled(extension, false);
+  }
 });

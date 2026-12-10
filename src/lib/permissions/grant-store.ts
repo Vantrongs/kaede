@@ -1,20 +1,16 @@
-import { toRaw } from "vue";
-
 export type GrantSettings = { "permissions": unknown };
 
 type Dictionary = Record<string, unknown>;
+type GrantStore = Record<string, Record<string, boolean>>;
 
-const vueMarkers = ["__v_isRef", "__v_skip", "__v_isReadonly", "__v_isReactive", "__v_raw"];
+function ownDataValue(object: object, key: string): unknown {
+  // A descriptor bypasses Vue's reactive get trap and any accessor supplied by a hook.
+  const descriptor = Object.getOwnPropertyDescriptor(object, key);
 
-function hasOwn(parent: Dictionary, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(parent, key);
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
-function ownValue(parent: Dictionary, key: string): unknown {
-  return hasOwn(parent, key) ? parent[key] : undefined;
-}
-
-function isRecord(value: unknown): value is Dictionary {
+function isPlainRecord(value: unknown): value is Dictionary {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -23,51 +19,107 @@ function isRecord(value: unknown): value is Dictionary {
   return prototype === Object.prototype || prototype === null;
 }
 
-function replaceValue(parent: Dictionary, key: string, previous: unknown, value: unknown): void {
-  // Vue follows ref and raw markers on the old value during assignment.
-  if (typeof previous === "object" && previous !== null
-    && ("__v_isRef" in previous || "__v_raw" in previous)) {
-    delete parent[key];
-  }
-  parent[key] = value;
+function isSafeGrantKey(key: string): boolean {
+  return !key.startsWith("__v_") && key !== "__proto__" && key !== "__isVue";
 }
 
-function ensureRecord(
-  parent: Dictionary, key: string, keep: (value: unknown) => boolean,
-): Dictionary {
-  const existing = ownValue(toRaw(parent), key);
+export function normalizeGrantStore(value: unknown): GrantStore {
+  const next: GrantStore = {};
 
-  if (!isRecord(existing) || vueMarkers.some(marker => hasOwn(existing, marker))) {
-    const entries = typeof existing === "object" && existing !== null && !Array.isArray(existing)
-      ? Object.entries(existing).filter(([name, value]) => !name.startsWith("__v_") && keep(value))
-      : [];
+  if (!isPlainRecord(value)) {
+    return next;
+  }
+  for (const key of Object.keys(value)) {
+    if (!isSafeGrantKey(key)) {
+      continue;
+    }
+    const rawBucket = ownDataValue(value, key);
 
-    replaceValue(parent, key, existing, Object.fromEntries(entries));
+    if (!isPlainRecord(rawBucket)) {
+      continue;
+    }
+    const bucket: Record<string, boolean> = {};
+
+    for (const permission of Object.keys(rawBucket)) {
+      if (!isSafeGrantKey(permission)) {
+        continue;
+      }
+      const decision = ownDataValue(rawBucket, permission);
+
+      if (typeof decision === "boolean") {
+        bucket[permission] = decision;
+      }
+    }
+    if (Object.keys(bucket).length > 0) {
+      next[key] = bucket;
+    }
   }
 
-  // Read back through the parent so Vue tracks writes to the new record.
-  return parent[key] as Dictionary;
+  return next;
+}
+
+function isCleanGrantStore(value: unknown): value is GrantStore {
+  return isPlainRecord(value) && Object.isExtensible(value) && Object.keys(value).every(key => {
+    const bucket = ownDataValue(value, key);
+
+    return isSafeGrantKey(key) && isPlainRecord(bucket) && Object.isExtensible(bucket)
+      && Object.keys(bucket).every(permission => (
+        isSafeGrantKey(permission) && typeof ownDataValue(bucket, permission) === "boolean"
+      ));
+  });
+}
+
+export function readRawPermissions(settings: GrantSettings): unknown {
+  return ownDataValue(settings, "permissions");
 }
 
 export function readGrant(
   settings: GrantSettings, key: string, permission: string,
 ): boolean | undefined {
-  // Only unwrap settings. Stored JSON may itself contain a misleading __v_raw.
-  const store = ownValue(toRaw(settings), "permissions");
-  const bucket = isRecord(store) && ownValue(store, key);
-  const value = isRecord(bucket) ? ownValue(bucket, permission) : undefined;
+  if (!isSafeGrantKey(key) || !isSafeGrantKey(permission)) {
+    return;
+  }
+  const store = readRawPermissions(settings);
+  const bucket = isPlainRecord(store) ? ownDataValue(store, key) : undefined;
+  const decision = isPlainRecord(bucket) ? ownDataValue(bucket, permission) : undefined;
 
-  return typeof value === "boolean" ? value : undefined;
+  return typeof decision === "boolean" ? decision : undefined;
 }
 
 export function writeGrant(
   settings: GrantSettings, key: string, permission: string, allowed: boolean,
 ): void {
-  const store = ensureRecord(settings, "permissions", isRecord);
-  const bucket = ensureRecord(store, key, value => typeof value === "boolean");
-  const previous = ownValue(toRaw(bucket), permission);
+  if (!isSafeGrantKey(key) || !isSafeGrantKey(permission)) {
+    throw new TypeError("Invalid grant key");
+  }
+  const rawStore = readRawPermissions(settings);
 
-  if (previous !== allowed) {
-    replaceValue(bucket, permission, previous, allowed);
+  if (!isCleanGrantStore(rawStore)) {
+    const nextStore = normalizeGrantStore(rawStore);
+
+    nextStore[key] = { ...nextStore[key], [permission]: allowed };
+    // Vue's set trap inspects ref and raw markers on the previous value.
+    delete (settings as Dictionary).permissions;
+    settings.permissions = nextStore;
+
+    return;
+  }
+  const store = settings.permissions as GrantStore;
+
+  if (!Object.prototype.hasOwnProperty.call(rawStore, key)) {
+    store[key] = { [permission]: allowed };
+
+    return;
+  }
+  const bucket = ownDataValue(rawStore, key) as Record<string, boolean>;
+
+  if (ownDataValue(bucket, permission) === allowed) {
+    return;
+  }
+  // Vue shadows a legacy bucket of this name with its own function.
+  if (key === "hasOwnProperty") {
+    store[key] = { ...bucket, [permission]: allowed };
+  } else {
+    store[key][permission] = allowed;
   }
 }

@@ -18,19 +18,12 @@
 
 import { mock } from "bun:test";
 
+import windowMock from "../src/__mocks__/api/window.ts";
+import logMock from "../src/__mocks__/log.ts";
+
 const writeableThis = globalThis as unknown as Record<string, unknown>;
 
 writeableThis.__PRE_BUNDLED_FILENAME__ = "bun-test:0";
 
-// @ts-expect-error '.ts' imports work properly, but the error persists because no tsconfig is used
-import("../src/__mocks__/log.ts")
-  .then(module => {
-    // Mock the logging utilities
-    mock.module("@/lib/logging/log.ts", () => module.default);
-  });
-// @ts-expect-error '.ts' imports work properly, but the error persists because no tsconfig is used
-import("../src/__mocks__/api/window.ts")
-  .then(module => {
-    // Mock the window-related Tauri APIs
-    mock.module("@tauri-apps/api/window", () => module.default);
-  });
+mock.module("@/lib/logging/log.ts", () => logMock);
+mock.module("@tauri-apps/api/window", () => windowMock);

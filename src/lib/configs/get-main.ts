@@ -18,6 +18,7 @@
 
 import FileStructure from "@/constants/file-structure.ts";
 import { getDefaultConfig } from "@/lib/configs/scopes/get-default-config.ts";
+import { normalizeConfigPermissions } from "@/lib/configs/scopes/normalize-config-permissions.ts";
 import { regenerateConfigFile } from "@/lib/configs/scopes/regenerate-config-file.ts";
 import FileManager from "@/lib/file-manager";
 import Hooks from "@/lib/hooks";
@@ -41,7 +42,7 @@ export async function getMain(properties?: Partial<{
     });
 
   if (hooksResult !== "continue" && hooksResult !== undefined) {
-    return hooksResult;
+    return normalizeConfigPermissions(hooksResult);
   }
 
   if (parsedFile?.status === "corrupt") {
@@ -83,5 +84,5 @@ export async function getMain(properties?: Partial<{
     });
   }
 
-  return config;
+  return normalizeConfigPermissions(config);
 }
