@@ -4,15 +4,20 @@ import { onMounted, type ShallowRef, shallowRef } from "vue";
 import Errors from "@/lib/errors";
 import { log } from "@/lib/logging/log.ts";
 
+const failedRead = Symbol();
 const pendingReads = new WeakMap<() => Promise<unknown>, Promise<unknown>>;
 
-function readUsage<T>(read: () => Promise<T>): Promise<T> {
+function readUsage<T>(read: () => Promise<T>): Promise<T | typeof failedRead> {
   const pending = pendingReads.get(read);
 
   if (pending) {
-    return pending as Promise<T>;
+    return pending as Promise<T | typeof failedRead>;
   }
-  const request = read();
+  const request = read().catch((error): typeof failedRead => {
+    log.error(__PRE_BUNDLED_FILENAME__, "Failed to poll system usage:", Errors.prettify(error));
+
+    return failedRead;
+  });
   const clear = (): boolean => pendingReads.delete(read);
 
   pendingReads.set(read, request);
@@ -39,11 +44,9 @@ export function useUsagePolling<T>(read: () => Promise<T>, initial: T): ShallowR
     try {
       const value = await readUsage(read);
 
-      if (isActive.value && started === generation) {
+      if (value !== failedRead && isActive.value && started === generation) {
         reading.value = value;
       }
-    } catch (error) {
-      log.error(__PRE_BUNDLED_FILENAME__, "Failed to poll system usage:", Errors.prettify(error));
     } finally {
       inFlight = false;
       if (isActive.value && started !== generation) {

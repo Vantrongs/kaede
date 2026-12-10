@@ -80,12 +80,13 @@ function handleSwitch(): void {
       </span>
       <span
         id="__home-page__current-playtime-information-time"
-        class="block w-full text-sm"
+        class="relative block w-full whitespace-pre text-sm"
         :style="styles.textSecondary"
       >
+        {{ " " }}
         <span
           id="__home-page__current-playtime-information-time-text"
-          class="block w-full whitespace-nowrap text-start"
+          class="absolute left-0 w-full whitespace-nowrap text-start"
         >
           {{ playTime }}
         </span>

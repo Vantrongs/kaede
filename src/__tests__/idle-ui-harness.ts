@@ -61,8 +61,15 @@ mock.module("@/lib/errors", () => ({ "default": { "prettify": String } }));
 class Element extends EventTarget {
   parentElement?: Element;
   src?          : string;
+  id = "";
   play = mock(asyncNoop);
   pause = mock(noop);
+
+  removeAttribute(name: string): void {
+    if (name === "id") {
+      this.id = "";
+    }
+  }
 }
 const documentState = Object.assign((new EventTarget), {
   "body"          : { "style": { "cursor": "" } },
@@ -88,8 +95,8 @@ const renderer = createRenderer<Element, Element>({
     child.parentElement = parent;
   }, "remove"   : () => {},
   "patchProp": (element, key, _, value) => {
-    if (key === "src") {
-      element.src = value;
+    if (key === "src" || key === "id") {
+      element[key] = value;
     }
   },
   "setText"    : noop, setElementText,

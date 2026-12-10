@@ -50,6 +50,7 @@ test("video follows initial and changed visibility until unmount", async () => {
   await nextTick();
   const video = view.bindings.video.value;
 
+  expect(video.id).toBe("__router__background-video");
   expect(video.src).toBe("one.mp4");
   expect(video.pause).toHaveBeenCalledTimes(1);
   setHidden(false);
@@ -62,6 +63,8 @@ test("video follows initial and changed visibility until unmount", async () => {
   const replacement = view.bindings.video.value;
 
   expect(replacement).not.toBe(video);
+  expect(video.id).toBe("");
+  expect(replacement.id).toBe("__router__background-video");
   expect(video.pause).toHaveBeenCalledTimes(3);
   expect(replacement.play).toHaveBeenCalledTimes(1);
   state.ui.background.image = "two.mp4";

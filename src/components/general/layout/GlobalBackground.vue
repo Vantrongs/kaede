@@ -11,6 +11,10 @@ import type { DeepNonNullable } from "@/types/utils/deep-non-nullable.type.ts";
 
 const video = useTemplateRef<HTMLVideoElement>("video");
 
+function clearOutgoingId(element: Element): void {
+  element.removeAttribute("id");
+}
+
 function syncPlayback(): void {
   if (document.hidden) {
     video.value?.pause();
@@ -57,7 +61,7 @@ watch([video, (): string => image.value.image], ([current], _, onCleanup) => {
         backdropFilter : `blur(${image.blur}px)`,
       }"
     ></div>
-    <Transition v-if="image.image !== ''" name="global-background">
+    <Transition v-if="image.image !== ''" name="global-background" @before-leave="clearOutgoingId">
       <template v-if="image.isVideo">
         <video
           id="__router__background-video"

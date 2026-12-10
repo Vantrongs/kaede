@@ -1,3 +1,5 @@
+import { setImmediate as flushPromises } from "node:timers/promises";
+
 import { afterEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { nextTick, type Ref } from "vue";
 
@@ -45,17 +47,17 @@ test.each([
 
   pending = Promise.withResolvers<typeof sample>();
   stale.resolve(sample);
-  await stale.promise;
+  await flushPromises();
   expect(reading.value).toEqual(initial);
   expect(read).toHaveBeenCalledTimes(2);
   pending.resolve(sample);
-  await pending.promise;
+  await flushPromises();
   expect(reading.value).toEqual(sample);
 
   pending = Promise.withResolvers<typeof sample>();
   jest.advanceTimersByTime(1000);
   pending.reject(new Error("IPC failed"));
-  await Promise.resolve();
+  await flushPromises();
   expect(error.mock.calls.flat()).toContain("Error: IPC failed");
 
   pending = Promise.withResolvers<typeof sample>();
@@ -64,27 +66,28 @@ test.each([
   view.unmount();
   expect(jest.getTimerCount()).toBe(0);
   pending.resolve(sample);
-  await pending.promise;
+  await flushPromises();
   pending = Promise.withResolvers<typeof sample>();
   const visible = mount<Record<string, Ref<unknown>>>(component, "");
 
   expect(read).toHaveBeenCalledTimes(5);
   visible.unmount();
   pending.resolve(sample);
-  await pending.promise;
+  await flushPromises();
   expect(visible.bindings[field].value).toEqual(initial);
   setHidden(true);
   setHidden(false);
   expect(read).toHaveBeenCalledTimes(5);
 });
 
-test("a visible CPU widget remount shares its pending read and continues polling", async () => {
+test.each(["resolves", "rejects"])("a CPU widget remount shares a read that %s", async outcome => {
   const first = Promise.withResolvers<string>();
   const next = Promise.withResolvers<string>();
   const read = mock(() => next.promise).mockImplementationOnce(() => first.promise);
 
   mock.module("@/lib/development-mode", () => ({ "default": { "getCpuUsage": read } }));
   const { "default": cpu } = await import("@/components/general/development-mode/CpuUsage.vue");
+  const error = spyOn(log, "error");
 
   jest.useFakeTimers();
   const old = mount<{ "usage": Ref<string> }>(cpu, "");
@@ -95,15 +98,20 @@ test("a visible CPU widget remount shares its pending read and continues polling
 
   jest.advanceTimersByTime(2000);
   expect(read).toHaveBeenCalledTimes(1);
-  first.resolve("31.00");
-  await first.promise;
+  if (outcome === "rejects") {
+    first.reject(new Error("IPC failed"));
+  } else {
+    first.resolve("31.00");
+  }
+  await flushPromises();
+  expect(error).toHaveBeenCalledTimes(outcome === "rejects" ? 1 : 0);
   expect(old.bindings.usage.value).toBe("...");
-  expect(current.bindings.usage.value).toBe("31.00");
+  expect(current.bindings.usage.value).toBe(outcome === "rejects" ? "..." : "31.00");
 
   jest.advanceTimersByTime(1000);
   expect(read).toHaveBeenCalledTimes(2);
   next.resolve("42.00");
-  await next.promise;
+  await flushPromises();
   expect(current.bindings.usage.value).toBe("42.00");
 });
 
