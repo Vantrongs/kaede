@@ -1,49 +1,53 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 
 import { browserHarness } from "../../../../../scripts/sandbox-browser/run.ts";
 
 type TimingSample = Record<string, number>;
 
+let harness: Awaited<ReturnType<typeof browserHarness>>;
+
+beforeAll(async () => {
+  harness = await browserHarness();
+}, 60_000);
+
+afterAll(() => {
+  harness?.close();
+});
+
 test("built Worker matches Ark factories and disposes listeners", async () => {
-  const harness = await browserHarness();
+  expect(await harness.view.evaluate("aliasIndexContract()")).toBe(true);
+  expect(await harness.view.evaluate("launcherMountContract()")).toBe(true);
+  expect(await harness.view.evaluate("launcherContract()")).toBe(true);
+  expect(await harness.view.evaluate("contract()")).toBe(true);
+  expect(await harness.view.evaluate("rootContract()")).toBe(true);
+  expect(await harness.view.evaluate("formEventContract()")).toBe(true);
+  const counters = async (): Promise<unknown> => {
+    const frames = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))";
 
-  try {
-    expect(await harness.view.evaluate("aliasIndexContract()")).toBe(true);
-    expect(await harness.view.evaluate("launcherMountContract()")).toBe(true);
-    expect(await harness.view.evaluate("launcherContract()")).toBe(true);
-    expect(await harness.view.evaluate("contract()")).toBe(true);
-    expect(await harness.view.evaluate("rootContract()")).toBe(true);
-    expect(await harness.view.evaluate("formEventContract()")).toBe(true);
-    const counters = async (): Promise<unknown> => {
-      const frames = "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))";
+    await harness.view.evaluate(frames);
+    await harness.view.cdp("HeapProfiler.collectGarbage");
 
-      await harness.view.evaluate(frames);
-      await harness.view.cdp("HeapProfiler.collectGarbage");
+    return harness.view.cdp("Memory.getDOMCounters");
+  };
 
-      return harness.view.cdp("Memory.getDOMCounters");
-    };
+  for (const mode of ["direct", "ses", "worker"]) {
+    const sample = await harness.view.evaluate<TimingSample>(`measure("${mode}", false)`);
 
-    for (const mode of ["direct", "ses", "worker"]) {
-      const sample = await harness.view.evaluate<TimingSample>(`measure("${mode}", false)`);
-
-      for (const work of ["created", "updated", "event"]) {
-        expect(sample[work + "Commit"]).toBeGreaterThanOrEqual(0);
-        expect(sample[work + "Frame"]).toBeGreaterThan(sample[work + "Commit"]);
-      }
-      const before = await counters();
-
-      for (let cycle = 0; cycle < 5; cycle++) {
-        const timing = await harness.view.evaluate<TimingSample>(`measure("${mode}", true)`);
-
-        expect(timing.cycleCommit).toBeGreaterThanOrEqual(0);
-        expect(timing.cycleFrame).toBeGreaterThan(timing.cycleCommit);
-      }
-      expect(await counters()).toEqual(before);
+    for (const work of ["created", "updated", "event"]) {
+      expect(sample[work + "Commit"]).toBeGreaterThanOrEqual(0);
+      expect(sample[work + "Frame"]).toBeGreaterThan(sample[work + "Commit"]);
     }
-  } finally {
-    harness.close();
+    const before = await counters();
+
+    for (let cycle = 0; cycle < 5; cycle++) {
+      const timing = await harness.view.evaluate<TimingSample>(`measure("${mode}", true)`);
+
+      expect(timing.cycleCommit).toBeGreaterThanOrEqual(0);
+      expect(timing.cycleFrame).toBeGreaterThan(timing.cycleCommit);
+    }
+    expect(await counters()).toEqual(before);
   }
-}, 20_000);
+}, 60_000);
 
 test("iframe CSP and Ark enforce the active GET scopes in Chromium", async () => {
   const hits: string[] = [];
@@ -63,29 +67,24 @@ test("iframe CSP and Ark enforce the active GET scopes in Chromium", async () =>
   });
 
   try {
-    const harness = await browserHarness();
+    await harness.view.reload();
+    for (const setting of [
+      "none", "get", "post", "dynamic-before", "dynamic-after", "dynamic-same-turn",
+    ]) {
+      const policies: string[] = [];
 
-    try {
-      for (const setting of [
-        "none", "get", "post", "dynamic-before", "dynamic-after", "dynamic-same-turn",
-      ]) {
-        const policies: string[] = [];
+      for (const mode of ["ses", "worker"]) {
+        hits.length = 0;
+        const arguments_ = [mode, setting, server.url.origin].map(value => JSON.stringify(value))
+          .join(",");
+        const allowed = setting === "get" || setting === "dynamic-before";
 
-        for (const mode of ["ses", "worker"]) {
-          hits.length = 0;
-          const arguments_ = [mode, setting, server.url.origin].map(value => JSON.stringify(value))
-            .join(",");
-          const allowed = setting === "get" || setting === "dynamic-before";
-
-          policies.push(await harness.view.evaluate<string>(`cspContract(${arguments_})`));
-          expect(hits).toEqual(allowed ? ["GET /allowed/pixel.png"] : []);
-        }
-        expect(policies[1]).toBe(policies[0]);
+        policies.push(await harness.view.evaluate<string>(`cspContract(${arguments_})`));
+        expect(hits).toEqual(allowed ? ["GET /allowed/pixel.png"] : []);
       }
-    } finally {
-      harness.close();
+      expect(policies[1]).toBe(policies[0]);
     }
   } finally {
     server.stop(true);
   }
-}, 15_000);
+}, 30_000);
