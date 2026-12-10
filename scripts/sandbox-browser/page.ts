@@ -2,6 +2,7 @@ import "ses";
 
 import { createSafeDocument } from "ark-of-atrahasis";
 
+import { aliasIndexContract, launcherMountContract } from "./alias-contract.ts";
 import { cspContract } from "./csp-contract.ts";
 import { abandonedFetchContract, fetchContract } from "./fetch-contract.ts";
 import { formEventContract } from "./form-events.ts";
@@ -284,7 +285,7 @@ async function contract(): Promise<boolean> {
 }
 
 Object.assign(window, {
-  cspContract, abandonedFetchContract,
+  aliasIndexContract, launcherMountContract, cspContract, abandonedFetchContract,
   fetchContract, rootContract, formEventContract, measure, contract, launcherContract,
   lifecycleContract,
 });

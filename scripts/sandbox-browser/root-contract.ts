@@ -14,7 +14,10 @@ const workload = `(() => {
   header.setScope("row");
   header.setColspan(1000);
   header.setRowspan(65534);
-  gui.createTd().setRowspan(0);
+  const cell = gui.createTd();
+  cell.setRowspan(0);
+  root.appendChild(header);
+  root.appendChild(cell);
   gui.createTrack().setKind("subtitles");
   gui.createPicture().appendChild(gui.createSource());
   const sheet = gui.createStyle();
@@ -27,6 +30,68 @@ const workload = `(() => {
     }
     throw Error("Expected " + code);
   };
+  const expectError = (code, operation, run) => {
+    try { run(); } catch (error) {
+      if (error.code === code && error.operation === operation) return;
+      throw Error("Expected " + code + "/" + operation +
+        ", received " + error.code + "/" + error.operation);
+    }
+    throw Error("Expected " + code + "/" + operation);
+  };
+  const input = gui.createInput();
+  for (const [operation, run] of [
+    ["input.type", () => input.setType("invalid")],
+    ["button.type", () => child.setType(42)],
+    ["source.type", () => gui.createSource().setType(42)],
+    ["autofocus", () => input.setAutofocus(true)],
+    ["autocomplete", () => input.setAutocomplete("on")],
+    ["aria", () => input.getAria("bad key")],
+    ["data", () => input.setData("bad key", "value")],
+  ]) expectError("INVALID_ARGUMENT", operation, run);
+  expectError("INVALID_ARGUMENT", "listener options", () =>
+    input.onInput(() => {}, new Proxy({}, { ownKeys() { throw Error("options"); } })));
+  expectError("NODE_DISPOSED", "node", () => input.onInput(() => {}, new Proxy({}, {
+    ownKeys() { input.dispose(); return []; }
+  })));
+  expectError("NODE_DISPOSED", "node", () => input.addEventListener("unsupported", () => {}));
+  const { setText, dispose } = gui.createSpan();
+  setText("extracted");
+  dispose();
+  expectError("NODE_DISPOSED", "node", () => setText("expired"));
+  const text = gui.createTextNode("old");
+  const { setText: changeText, dispose: dropText } = text;
+  changeText("new");
+  if (text.getText() !== "new") throw Error("Extracted text setter");
+  dropText();
+  const tempSheet = gui.createStyle();
+  const { setCSS, dispose: dropSheet } = tempSheet;
+  setCSS("span { color: red }");
+  dropSheet();
+  expectError("NODE_DISPOSED", "stylesheet", () => tempSheet.getCSS());
+  for (const mutate of [
+    () => root.appendChild(sheet), () => root.removeChild(sheet),
+    () => root.insertBefore(sheet, header), () => root.insertBefore(header, sheet),
+    () => root.replaceChild(sheet, header), () => root.replaceChild(header, sheet),
+  ]) expectError("CROSS_OWNER_NODE", "child", mutate);
+  const outputParent = gui.createDiv();
+  const output = gui.createOutput();
+  outputParent.appendChild(output);
+  root.appendChild(outputParent);
+  const original = gui.createTextNode("original");
+  output.appendChild(original);
+  const sameText = expected => {
+    const values = [output.getValue(), output.getText(), outputParent.getText()];
+    if (values.some(text => text !== expected)) {
+      throw Error("Output text mismatch: " + expected);
+    }
+  };
+  output.setValue("value");
+  sameText("value");
+  expectError("NODE_DISPOSED", "node", () => original.getText());
+  output.setText("text");
+  sameText("text");
+  output.appendChild(gui.createTextNode(" node"));
+  sameText("text node");
   invalid("URL_DENIED", () => sheet.setCSS("a { background-image: url(test.png) }"));
   if (sheet.getCSS() !== rule) throw Error("Rejected stylesheet replaced");
   invalid("INVALID_ARGUMENT", () => header.setColspan(0));
@@ -76,6 +141,37 @@ const workload = `(() => {
   child.setTitle("hello");
   child.setData("coerced", "hello");
   child.setTabIndex(7);
+  const remove = child.addEventListener("input", () => {}, {
+    preventDefault: true,
+  });
+  const retained = ui("retained");
+  const detached = retained.getElement("retained");
+  const retainedSheet = retained.createStyle();
+  detached.setText("still live");
+  detached.detach();
+  for (let i = 0; i < 50; i++) {
+    const doc = ui("temporary" + i);
+    const node = doc.getElement("temporary" + i);
+    node.appendChild(doc.createParagraph());
+    if (i % 2) node.dispose(); else node.detach();
+  }
+  return {
+    enable() {
+      remove();
+      retainedSheet.setCSS("output { color: green }");
+      const sibling = retained.createSpan();
+      sibling.setId("sibling");
+      retained.appendChild(sibling);
+      const reopened = ui("retained");
+      if (reopened.getElement("sibling") !== sibling) throw Error("Lost older mount contents");
+      const replacement = reopened.getElement("retained");
+      replacement.setId("replacement");
+      retained.appendChild(detached);
+      if (retained.getElement("retained") !== detached || detached.getText() !== "still live" ||
+        retained.getElement("replacement") !== replacement) throw Error("Retained facade");
+      retained.appendChild(retained.createDiv());
+    }
+  };
 })()`;
 
 export async function rootContract(): Promise<boolean> {
@@ -93,6 +189,16 @@ export async function rootContract(): Promise<boolean> {
       if (link.dispatchEvent(click)) throw new Error("Frame navigation allowed");
       const button = document_.querySelector("button")!;
 
+      if (document_.querySelectorAll("kaede-extension-root:empty").length > 0 ||
+        document_.querySelector("th")?.getAttribute("colspan") !== "1000" ||
+        document_.querySelector("th")?.getAttribute("rowspan") !== "65534" ||
+        document_.querySelector("td")?.getAttribute("rowspan") !== "0" ||
+        document_.querySelector("output")?.value !== "text node") {
+        throw new Error(mode + " retained an empty mount or lost a committed cell/output value");
+      }
+      if (button.dispatchEvent(new Event("input", { "cancelable": true }))) {
+        throw new Error("Connected listener did not cancel before removal");
+      }
       if (button.textContent !== "hello" || button.title !== "hello" ||
         button.dataset.coerced !== "hello" || button.tabIndex !== 7 ||
         getComputedStyle(button).outlineOffset !== "13px" ||
@@ -103,7 +209,13 @@ export async function rootContract(): Promise<boolean> {
         throw new Error("Declarative cancellation failed");
       }
       await api.enable();
-      if (button.textContent !== "retained" ||
+      const input = new Event("input", { "cancelable": true });
+
+      if (!button.isConnected || !button.dispatchEvent(input)) {
+        throw new Error("Listener survived removal on a connected button");
+      }
+      if (document_.querySelector("#retained")?.textContent !== "still live" ||
+        button.textContent !== "retained" ||
         document_.getElementById("nested")?.textContent !== "reopened") {
         throw new Error("Detached child or reopened alias missing");
       }

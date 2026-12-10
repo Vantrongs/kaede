@@ -4,13 +4,13 @@ export type Factory = Extract<keyof SafeDocument, `create${string}`>;
 export type Primitive = string | boolean | number;
 export type EventOptions = DeclarativeListenerOptions;
 export type UIOp =
-  | ["root", number, string, number]
-  | ["create", number, number, Factory, Primitive[]]
+  | ["root", number, string]
+  | ["create", number, Factory, Primitive[]]
   | ["set", number, string, Primitive[]]
   | ["blur" | "detach" | "dispose", number]
   | ["style", number, string, string | null]
-  | ["appendChild" | "removeChild", number, number]
-  | ["insertBefore" | "replaceChild", number, number, number]
+  | ["appendChild" | "removeChild", number | string, number]
+  | ["insertBefore" | "replaceChild", number | string, number, number]
   | ["release", number]
   | ["listen", number, string, number, EventOptions]
   | ["unlisten", number, number];

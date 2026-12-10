@@ -2,20 +2,68 @@ import {
   createSafeDomain, type SafeContainerElement, type SafeDocument, type SafeDomain, type SafeElement,
 } from "ark-of-atrahasis";
 import { getRealNode } from "ark-of-atrahasis/host";
+import { requireString } from "ark-of-atrahasis/validators";
 
 import { buildExtensionURLPolicy, frameCSP, httpGetScopes } from "./ui-policy.ts";
 
-type Alias = { "mount": SafeDocument; "gui": SafeDocument; "root": SafeContainerElement };
+export function createAliasRoot(mount: SafeDocument, alias: string): SafeContainerElement {
+  const root = mount.createDiv();
+  const { appendChild } = mount;
+
+  root.setId(alias);
+  appendChild(root);
+
+  return root;
+}
+
+type Mount = { "element": HTMLElement; "document": SafeDocument };
+
+export function scopedDocument(
+  domain: SafeDomain, factories: SafeDocument, alias: string, root: SafeContainerElement,
+  mount: () => SafeDocument, currentMount: () => SafeDocument | undefined,
+): SafeDocument {
+  return {
+    ...factories,
+    appendChild(child): void {
+      const { appendChild } = mount();
+
+      appendChild(child);
+    },
+    "insertBefore": (child, reference) => mount().insertBefore(child, reference),
+    removeChild(child): void {
+      const { removeChild } = mount();
+
+      removeChild(child);
+    },
+    "replaceChild": (child, reference) => mount().replaceChild(child, reference),
+    "dispose"     : () => currentMount()?.dispose(),
+    getElement(id: string): SafeElement | null {
+      requireString(id);
+      if (alias && alias === id && getRealNode(domain, root)?.isConnected && root.getId() === id) {
+        return root;
+      }
+
+      return currentMount()?.getElement(id) ?? null;
+    },
+  };
+}
 
 export class ExtensionUI {
-  private frame? : HTMLIFrameElement;
-  private domain?: SafeDomain;
-  private scopes : string[] = [];
-  private aliases = new Map<string, Alias>;
+  private frame?    : HTMLIFrameElement;
+  private domain?   : SafeDomain;
+  private scopes    : string[] = [];
+  private aliases = new Map<string, SafeContainerElement>;
+  private mounts = new Map<string, Mount>;
+  private locations = new WeakMap<Node, string>;
+  private factories?: SafeDocument;
+  private observer? : MutationObserver;
 
   constructor(private id: string, private signal: AbortSignal) {
     signal.addEventListener("abort", () => {
+      this.observer?.disconnect();
       this.domain?.dispose();
+      this.factories = this.domain = this.observer = undefined;
+      this.mounts.clear();
       this.frame?.remove();
       this.frame = undefined;
       this.aliases.clear();
@@ -37,6 +85,30 @@ export class ExtensionUI {
     this.frameDocument();
 
     return this.domain!;
+  }
+
+  private releaseMount(node: Node): void {
+    const alias = this.locations.get(node);
+    const mount = alias === undefined ? undefined : this.mounts.get(alias);
+
+    if (mount?.element !== node || (node.isConnected && node.hasChildNodes())) return;
+    mount.document.dispose();
+    mount.element.remove();
+    this.mounts.delete(alias!);
+  }
+
+  private releaseAliases(branch: Node): void {
+    if (this.aliases.size === 0 || branch.nodeType !== 1 || branch.isConnected) return;
+    const elements = branch.ownerDocument!.createTreeWalker(branch, NodeFilter.SHOW_ELEMENT);
+    let node: Node | null = branch;
+
+    do {
+      const alias = this.locations.get(node);
+      const current = alias === undefined ? undefined : this.aliases.get(alias);
+
+      if (current && !getRealNode(this.domain!, current)?.isConnected) this.aliases.delete(alias!);
+      node = elements.nextNode();
+    } while (node);
   }
 
   private frameDocument(): Document {
@@ -70,8 +142,28 @@ export class ExtensionUI {
 
         document_.addEventListener("click", preventNavigation, true);
         document_.addEventListener("auxclick", preventNavigation, true);
+        this.factories = this.domain.mount(document_.body);
+        this.observer = new MutationObserver(records => {
+          for (const record of records) {
+            if (record.target === document_.body) {
+              for (const node of record.addedNodes) {
+                if (node.isConnected) this.releaseMount(node);
+              }
+            }
+            if (record.removedNodes.length === 0) continue;
+            if (record.target.isConnected) this.releaseMount(record.target);
+            for (const node of record.removedNodes) {
+              this.releaseAliases(node);
+              if (record.target === document_.body) this.releaseMount(node);
+            }
+          }
+        });
+        this.observer.observe(document_.body, { "childList": true, "subtree": true });
         this.frame = frame;
       } catch (error) {
+        this.observer?.disconnect();
+        this.domain?.dispose();
+        this.factories = this.domain = this.observer = undefined;
         frame.remove();
         throw error;
       }
@@ -80,40 +172,56 @@ export class ExtensionUI {
     return this.frame.contentDocument!;
   }
 
+  factoryDocument(): SafeDocument {
+    this.frameDocument();
+
+    return this.factories!;
+  }
+
+  mount(alias: string): SafeDocument {
+    const current = this.mounts.get(alias);
+
+    if (current) return current.document;
+    const frame = this.frameDocument();
+    const element = frame.createElement("kaede-extension-root");
+
+    element.style.display = "block";
+    frame.body.append(element);
+    try {
+      const document = this.domain!.mount(element);
+
+      this.locations.set(element, alias);
+      this.mounts.set(alias, { element, document });
+
+      return document;
+    } catch (error) {
+      element.remove();
+      throw error;
+    }
+  }
+
+  createRoot(alias: string): SafeContainerElement {
+    return createAliasRoot(this.mount(alias), alias);
+  }
+
   document(alias: string): SafeDocument {
     if (typeof alias !== "string") throw new TypeError("Expected root ID");
-    const document_ = this.frameDocument();
-    const existing = this.aliases.get(alias);
+    const factories = this.factoryDocument();
+    const domain = this.domain!;
+    let root = this.aliases.get(alias);
 
-    if (existing && getRealNode(this.domain!, existing.root)?.isConnected) return existing.gui;
-    let gui = existing?.mount;
-
-    if (!gui) {
-      const mount = document_.createElement("kaede-extension-root");
-
-      mount.style.display = "block";
-      document_.body.append(mount);
-      gui = this.domain!.mount(mount);
+    if (!root || !getRealNode(domain, root)?.isConnected) {
+      root = this.createRoot(alias);
+      this.locations.set(getRealNode(domain, root)!, alias);
+      this.aliases.set(alias, root);
     }
-    const root = gui.createDiv();
 
-    root.setId(alias);
-    const { appendChild } = gui;
+    const currentMount = (): SafeDocument | undefined => {
+      this.frameDocument();
 
-    appendChild(root);
-    const mounted = gui;
-    const scoped = {
-      ...gui,
-      "getElement": (id: string): SafeElement | null => {
-        if (alias && id === alias && getRealNode(this.getDomain(), root)?.isConnected &&
-          root.getId() === id) return root;
-
-        return mounted.getElement(id);
-      },
+      return this.mounts.get(alias)?.document;
     };
 
-    this.aliases.set(alias, { "mount": mounted, "gui": scoped, root });
-
-    return scoped;
+    return scopedDocument(domain, factories, alias, root, () => this.mount(alias), currentMount);
   }
 }

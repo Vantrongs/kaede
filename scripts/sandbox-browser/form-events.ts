@@ -21,6 +21,17 @@ export async function formEventContract(): Promise<boolean> {
       child.setValue("17");
       parent.setValue("parent");
     });
+    const select = gui.createSelect();
+    for (const value of ["before", "after"]) {
+      const option = gui.createOption();
+      option.setValue(value);
+      select.appendChild(option);
+    }
+    root.appendChild(select);
+    select.setValue("before");
+    root.onInput(event => {
+      if (event.target.value === "after") report.setTitle(select.getValue());
+    });
     const radios = [1, 2].map(() => {
       const radio = gui.createInput();
       radio.setType("radio");
@@ -67,6 +78,10 @@ export async function formEventContract(): Promise<boolean> {
     const frameDocument = document.querySelector("iframe")!.contentDocument!;
     const [child, first, second, box] = frameDocument.querySelectorAll("input");
 
+    const select = frameDocument.querySelector("select")!;
+
+    select.value = "after";
+    select.dispatchEvent(new Event("input", { "bubbles": true }));
     child.click();
     box.dispatchEvent(new Event("click", { "cancelable": true }));
     first.click();
@@ -74,6 +89,9 @@ export async function formEventContract(): Promise<boolean> {
     await api.disable();
     const read = (): string | null | undefined => frameDocument.querySelector("span")?.textContent;
 
+    if (frameDocument.querySelector("span")?.title !== "after") {
+      throw new Error("Delegated input did not reconcile the select before the callback");
+    }
     if (read() !== "17,false,true,true") throw new Error("Radio peer did not uncheck");
     await api.enable();
     first.click();

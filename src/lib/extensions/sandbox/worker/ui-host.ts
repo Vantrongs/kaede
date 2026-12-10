@@ -1,4 +1,4 @@
-import type { SafeContainerElement, SafeDocument, SafeElement, SafeEvent } from "ark-of-atrahasis";
+import type { SafeContainerElement, SafeElement, SafeEvent } from "ark-of-atrahasis";
 import { getRealNode } from "ark-of-atrahasis/host";
 
 import type { ExtensionUI } from "../ui-root.ts";
@@ -9,14 +9,15 @@ import { Factories } from "./ui-methods.ts";
 import type { UIOp } from "./ui-protocol.ts";
 
 type Wrapper = SafeContainerElement & Record<string, (...arguments_: never[]) => unknown>;
+type EventType = Parameters<SafeElement["addEventListener"]>[0];
 const interactive = new Set<string>(InteractiveFactories);
 
 export class WorkerUIHost {
   private ackSeq = 0;
+  private valueHandles = new WeakMap<EventTarget, number>;
   private controls = new FormControls;
   private nodes = new Map<number, Wrapper>;
   private listeners = new Map<number, Map<number, () => void>>;
-  private mounts = new Map<number, SafeDocument>;
 
   constructor(
     private roots: ExtensionUI, private grants: Set<string>,
@@ -31,34 +32,46 @@ export class WorkerUIHost {
       const [kind, id] = op;
 
       if (kind === "root") {
-        const gui = this.roots.document(op[2]);
-
-        this.mounts.set(op[3], gui);
-        this.nodes.set(id, gui.getElement(op[2]) as Wrapper);
+        this.nodes.set(id, this.roots.createRoot(op[2]) as Wrapper);
         continue;
       }
       if (kind === "create") {
-        const factory = op[3];
-        const arguments_ = op[4];
+        const factory = op[2];
+        const arguments_ = op[3];
 
         if (!Object.prototype.hasOwnProperty.call(Factories, factory) ||
           (interactive.has(factory) && !this.grants.has("ui::interactivity"))) {
           throw new Error("Unavailable UI factory");
         }
-        const create = this.mounts.get(op[2])![factory] as (...arguments__: never[]) => unknown;
+        const create = this.roots.factoryDocument()[factory];
 
-        const wrapper = create(...arguments_ as never[]) as Wrapper;
+        const wrapper = Reflect.apply(create, undefined, arguments_) as Wrapper;
 
         this.nodes.set(id, wrapper);
         const real = getRealNode(this.roots.getDomain(), wrapper);
 
+        if (real && "getValue" in wrapper) this.valueHandles.set(real, id);
         if (real && real.nodeType === 1) this.controls.register(real as Element, id);
         continue;
       }
-      const node = this.nodes.get(id)!;
+      if (kind === "appendChild" || kind === "removeChild" ||
+        kind === "insertBefore" || kind === "replaceChild") {
+        const parent = typeof id === "string" ? this.roots.mount(id) : this.nodes.get(id)!;
+        const child = this.nodes.get(op[2])!;
 
+        if (kind === "insertBefore" || kind === "replaceChild") {
+          parent[kind](child, this.nodes.get(op[3])!);
+        } else {
+          parent[kind](child);
+        }
+        if (kind !== "removeChild") {
+          this.controls.inserted(getRealNode(this.roots.getDomain(), child) as Element);
+        }
+        continue;
+      }
       switch (kind) {
         case "set": {
+          const node = this.nodes.get(id)!;
           const method = op[2];
 
           if (!method.startsWith("set") || !Object.prototype.hasOwnProperty.call(node, method)) {
@@ -77,32 +90,16 @@ export class WorkerUIHost {
           break;
         }
         case "style": {
+          const node = this.nodes.get(id)!;
+
           if (op[3] === null) node.style.remove(op[2]);
           else node.style.set(op[2], op[3]);
-          break;
-        }
-        case "appendChild":
-        case "removeChild": {
-          const child = this.nodes.get(op[2])!;
-
-          (this.mounts.get(id) ?? node)[kind](child);
-          if (kind === "appendChild") {
-            this.controls.inserted(getRealNode(this.roots.getDomain(), child) as Element);
-          }
-          break;
-        }
-        case "replaceChild":
-        case "insertBefore": {
-          const child = this.nodes.get(op[2])!;
-
-          (this.mounts.get(id) ?? node)[kind](child, this.nodes.get(op[3])!);
-          this.controls.inserted(getRealNode(this.roots.getDomain(), child) as Element);
           break;
         }
         case "detach":
         case "blur":
         case "dispose": {
-          node[kind]();
+          this.nodes.get(id)![kind]();
           break;
         }
         case "release": {
@@ -120,6 +117,7 @@ export class WorkerUIHost {
           break;
         }
         case "listen": {
+          const node = this.nodes.get(id)!;
           const method = op[2];
           const listener = op[3];
           const options = op[4];
@@ -128,6 +126,12 @@ export class WorkerUIHost {
             throw new Error("Invalid UI listener");
           }
           const element = getRealNode(this.roots.getDomain(), node) as Element;
+          const type = method.slice(2).toLowerCase() as EventType;
+          let target: number | undefined;
+          // Ark snapshots omit node identity. Capture the handle immediately before its listener.
+          const identify = (event: Event): void => {
+            target = event.target ? this.valueHandles.get(event.target) : undefined;
+          };
           const handle = (event: SafeEvent): void => {
             const snapshot = {
               ...event,
@@ -139,7 +143,8 @@ export class WorkerUIHost {
             const checked = changes ? this.controls.checked(element) : undefined;
 
             this.send({
-              "kind": "event", "node": id, "ackSeq": this.ackSeq, listener, checked, snapshot,
+              "kind": "event", "node": id, "ackSeq": this.ackSeq,
+              listener, checked, snapshot, target,
             });
             if (checked && event.type === "click" && listener === -1) {
               // Checkable activation may be rolled back after an ancestor cancels the click.
@@ -150,11 +155,20 @@ export class WorkerUIHost {
               }, 0);
             }
           };
-          const cleanup = node.addEventListener(
-            method.slice(2).toLowerCase() as Parameters<SafeElement["addEventListener"]>[0],
-            handle,
-            options,
-          );
+
+          element.addEventListener(type, identify);
+          let remove: () => void;
+
+          try {
+            remove = node.addEventListener(type, handle, options);
+          } catch (error) {
+            element.removeEventListener(type, identify);
+            throw error;
+          }
+          const cleanup = (): void => {
+            element.removeEventListener(type, identify);
+            remove();
+          };
           let listeners = this.listeners.get(id);
 
           if (!listeners) {
@@ -181,6 +195,5 @@ export class WorkerUIHost {
     this.listeners.clear();
     this.nodes.clear();
     this.controls = new FormControls;
-    this.mounts.clear();
   }
 }

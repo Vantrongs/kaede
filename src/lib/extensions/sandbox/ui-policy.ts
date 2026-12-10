@@ -13,7 +13,8 @@ export function httpGetScopes(grants: Iterable<string | false>): string[] {
     const host = url.hostname.replace(/\.$/u, "");
 
     if (host === "asset.localhost" || host === "tauri.localhost") continue;
-    scopes.add(url.href);
+    // CSP3 host-source cannot express a literal outside this grammar (including IPv6).
+    if ((/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?$/iu).test(url.hostname)) scopes.add(url.href);
   }
 
   return [...scopes];
@@ -25,7 +26,7 @@ export function buildExtensionURLPolicy(scopes: readonly string[]): SafeURLPolic
   const allowedProtocols = [...new Set(protocols)];
   const rule = {
     "allowedScopes"   : scopes, allowedProtocols, "allowCredentials": false,
-    "allowQuery"      : true, "allowFragment"   : true,
+    "maxLength"       : 65_536, "allowQuery"      : true, "allowFragment"   : true,
   };
 
   return { "sinks": {
@@ -36,14 +37,13 @@ export function buildExtensionURLPolicy(scopes: readonly string[]): SafeURLPolic
 
 /*
  * CSP3 §3.3 fixes the policy at insertion: request media grants before opening UI.
- * §6.7.2.8 checks paths before redirects and continues checking hosts across redirects.
+ * §6.7.2.8 checks paths before redirects and continues checking hosts across redirects,
+ * including http: to https: default-port upgrades on the same host.
  */
 export function frameCSP(scopes: readonly string[]): string {
   const sources = scopes.flatMap(scope => {
     const url = new URL(scope);
 
-    // A literal host outside the CSP host-source grammar has no exact representation.
-    if (!(/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.?$/iu).test(url.hostname)) return [];
     const path = url.pathname.replace(/%[\da-f]{2}|[^a-z\d/._~-]/giu, token => (
       token.length === 3 ? token : "%" + token.codePointAt(0)!.toString(16)
         .padStart(2, "0")

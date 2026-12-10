@@ -61,7 +61,10 @@ export function setterValue(
         (kind === "SafeInputElement" ? isInputTypeAllowed : isValidMimeType);
 
       if (valid(value)) return requireString(value);
-      break;
+      const tag = kind === "SafeButtonElement" ? "button" :
+        (kind === "SafeInputElement" ? "input" : "source");
+
+      failUI("INVALID_ARGUMENT", tag + ".type");
     }
     case "CSS": {
       const css = requireString(value);
@@ -72,5 +75,5 @@ export function setterValue(
     }
     default: { return requireString(value); }
   }
-  failUI("INVALID_ARGUMENT", property);
+  failUI("INVALID_ARGUMENT", property.toLowerCase());
 }

@@ -139,7 +139,6 @@ export async function runInWorker(
 
 export function writeWorkerLog(level: unknown, id: string, messages: string[]): void {
   switch (level) {
-    case "trace":
     case "debug":
     case "info":
     case "warn":

@@ -71,6 +71,18 @@ test("inherited artifact buckets and permission decisions never authorize a requ
   }
 });
 
+test("an unchanged static decision skips unrelated historical buckets", () => {
+  const historical = new Proxy({}, {
+    ownKeys(): never {
+      throw new Error("Unrelated bucket traversed");
+    },
+  });
+  const settings = reactive({ "permissions": { historical, [key]: { "time::date": true } } });
+
+  writeGrant(settings, key, "time::date", true);
+  expect(readGrant(settings, key, "time::date")).toBe(true);
+});
+
 test("the first prompt answer repairs sibling grants and fires the deep watcher", async () => {
   const sibling = `artifact/${secondHash}`;
   const settings = reactive({

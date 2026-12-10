@@ -102,26 +102,22 @@ export function writeGrant(
     throw new TypeError("Invalid grant key");
   }
   const rawStore = readRawPermissions(settings);
+  const stored = isPlainRecord(rawStore) ? ownDataValue(rawStore, key) : undefined;
+
+  if (isPlainRecord(stored) && ownDataValue(stored, permission) === allowed) return;
   const clean = isCleanGrantStore(rawStore);
 
-  if (clean) {
-    const bucket = ownDataValue(rawStore, key) as Record<string, boolean> | undefined;
+  // SES freezes inherited names, and Vue shadows some of them on reactive objects.
+  if (clean && !(key in Object.prototype) && !(permission in Object.prototype)) {
+    const store = settings.permissions as GrantStore;
 
-    if (bucket && ownDataValue(bucket, permission) === allowed) {
-      return;
+    if (stored) {
+      store[key][permission] = allowed;
+    } else {
+      store[key] = { [permission]: allowed };
     }
-    // SES freezes inherited names, and Vue shadows some of them on reactive objects.
-    if (!(key in Object.prototype) && !(permission in Object.prototype)) {
-      const store = settings.permissions as GrantStore;
 
-      if (bucket) {
-        store[key][permission] = allowed;
-      } else {
-        store[key] = { [permission]: allowed };
-      }
-
-      return;
-    }
+    return;
   }
 
   const nextStore = normalizeGrantStore(rawStore);

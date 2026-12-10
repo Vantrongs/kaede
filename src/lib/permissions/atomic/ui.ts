@@ -17,11 +17,40 @@
  */
 import "ses";
 
-import { createSafeDocument, type SafeDocument } from "ark-of-atrahasis";
+import {
+  createSafeDomain, type SafeContainerElement, type SafeDocument, type SafeDomain,
+} from "ark-of-atrahasis";
+import { getRealNode } from "ark-of-atrahasis/host";
 
-import type { ExtensionUI } from "@/lib/extensions/sandbox/ui-root.ts";
+import {
+  createAliasRoot, type ExtensionUI, scopedDocument,
+} from "@/lib/extensions/sandbox/ui-root.ts";
 import { restrictUI } from "@/lib/extensions/sandbox/ui-scope.ts";
 import { log } from "@/lib/logging/log.ts";
+
+type LauncherMount = {
+  "domain": SafeDomain; "mount": SafeDocument; "root": SafeContainerElement; "gui": SafeDocument;
+};
+const launcherMounts = new WeakMap<HTMLElement, LauncherMount>;
+
+function launcherDocument(elementId: string): SafeDocument {
+  const element = document.getElementById(elementId);
+
+  if (!element) throw new Error("Extension UI mount unavailable");
+  const existing = launcherMounts.get(element);
+
+  if (existing && getRealNode(existing.domain, existing.root)?.isConnected &&
+    existing.root.getId() === elementId) return existing.gui;
+  const domain = existing?.domain ??
+    createSafeDomain(element.ownerDocument, { "allowStylesheet": true });
+  const mount = existing?.mount ?? domain.mount(element);
+  const root = createAliasRoot(mount, elementId);
+  const gui = scopedDocument(domain, mount, elementId, root, () => mount, () => mount);
+
+  launcherMounts.set(element, { domain, mount, root, gui });
+
+  return gui;
+}
 
 export function handleUIPermission({
   id,
@@ -32,15 +61,7 @@ export function handleUIPermission({
   "scope": "basic" | "interactivity";
 }): unknown {
   return (elementId: string): unknown => {
-    let gui: SafeDocument;
-
-    if (ui) gui = ui.document(elementId);
-    else {
-      const mount = document.getElementById(elementId);
-
-      if (!mount) throw new Error("Extension UI mount unavailable");
-      gui = createSafeDocument(mount, { "allowStylesheet": true });
-    }
+    const gui = ui ? ui.document(elementId) : launcherDocument(elementId);
 
     log.info(__PRE_BUNDLED_FILENAME__, `Created a safe DOM for '${id}' with '#${elementId}'`);
 

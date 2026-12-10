@@ -105,3 +105,27 @@ export const Factories = {
   "createTextNode"   : "SafeTextNode",
   "createStyle"      : "SafeStyleSheet",
 } as const satisfies Record<Factory, keyof typeof Methods>;
+
+export function bindWrapperMethods(prototypes: Set<object>): void {
+  // Bind on first access so each wrapper pays only for methods the guest actually uses.
+  for (const proto of prototypes) {
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(proto))) {
+      if (typeof descriptor.value !== "function") continue;
+      const bound = new WeakMap<object, (...arguments_: never[]) => unknown>;
+
+      Object.defineProperty(proto, key, {
+        "enumerable": true,
+        get(this: object) {
+          const existing = bound.get(this);
+
+          if (existing) return existing;
+          const method = Object.freeze(descriptor.value.bind(this));
+
+          bound.set(this, method);
+
+          return method;
+        },
+      });
+    }
+  }
+}

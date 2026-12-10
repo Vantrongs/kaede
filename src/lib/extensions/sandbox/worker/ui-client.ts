@@ -11,12 +11,12 @@ import { restrictUI } from "../ui-scope.ts";
 import type { ToWorker } from "./protocol.ts";
 import { failUI } from "./ui-error.ts";
 import { listenerOptions, workerEvents } from "./ui-event.ts";
-import { Factories, Methods } from "./ui-methods.ts";
+import { bindWrapperMethods, Factories, Methods } from "./ui-methods.ts";
 import type { CheckedValues, EventOptions, Factory, Primitive, UIOp } from "./ui-protocol.ts";
 import { WorkerRoots } from "./ui-roots.ts";
 import { setterValue } from "./ui-setters.ts";
 import { workerStyle } from "./ui-style.ts";
-import { detach, findNode, type Handler, type State, subtreeText, treeMethods } from "./ui-tree.ts";
+import { detach, type Handler, type State, subtreeText, treeMethods } from "./ui-tree.ts";
 
 type Kind = keyof typeof Methods;
 const events = new Map<string, string>(Object.entries(PUBLIC_EVENT_CATALOG).map(
@@ -40,7 +40,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
   let nextBatch = 1;
   let ops: UIOp[] = [];
   let urls = createURLPolicy();
-  const states = new WeakMap<object, State | null>;
+  const states = new WeakMap<object, State>;
   const liveListeners = new Map<number, WeakRef<State>>;
   const orphaned = new FinalizationRegistry<number>(id => {
     liveListeners.delete(id);
@@ -51,6 +51,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
 
   function flush(): void {
     if (ops.length > 0) {
+      roots.prune();
       const batch = ops;
 
       ops = [];
@@ -66,12 +67,13 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
   function state(wrapper: object): State {
     const entry = states.get(wrapper);
 
-    if (entry === null) failUI("NODE_DISPOSED", "node");
+    if (entry?.disposed) failUI("NODE_DISPOSED", entry.stylesheet ? "stylesheet" : "node");
     if (!entry) failUI("CROSS_OWNER_NODE", "child");
 
     return entry;
   }
   function invalidate(root: State): void {
+    roots.removed(root);
     detach(root);
     const stack = [root];
 
@@ -79,7 +81,9 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
       const node = stack.pop()!;
 
       orphaned.unregister(node.wrapper);
-      states.set(node.wrapper, null);
+      roots.forget(node);
+      node.disposed = true;
+      node.values = node.style = undefined;
       liveListeners.delete(node.id);
       queue(["release", node.id]);
       for (const child of node.children ?? []) stack.push(child);
@@ -87,25 +91,25 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
       node.parent = node.children = undefined;
     }
   }
-  function create(kind: Kind, mount: number): State {
+  function create(kind: Kind): State {
     const wrapper = Object.freeze(Object.create(prototypes.get(kind)!)) as object;
-    const node = { "id": ++sequence, wrapper, mount };
+    const node: State = { "id": ++sequence, wrapper, "stylesheet": kind === "SafeStyleSheet" };
 
     states.set(wrapper, node);
     orphaned.register(wrapper, node.id, wrapper);
 
     return node;
   }
-  function factory(mount: number, name: Factory, argument?: Primitive): object {
+  function factory(name: Factory, argument?: Primitive): object {
     validateFactory(name, argument);
     const kind = name === "createList" && argument === "description"
       ? "SafeDescriptionListElement" : Factories[name];
-    const node = create(kind, mount);
+    const node = create(kind);
     const takesArgument = !(name in FACTORY_TAGS) && name !== "createStyle";
 
     const arguments_ = takesArgument && argument !== undefined ? [argument] : [];
 
-    queue(["create", node.id, mount, name, arguments_]);
+    queue(["create", node.id, name, arguments_]);
     if (name === "createTextNode" && argument) node.values = new Map([["Text", argument]]);
     if ("getValue" in node.wrapper) liveListeners.set(node.id, new WeakRef(node));
     if (name === "createInput") queue(["listen", node.id, "onClick", -1, {}]);
@@ -124,6 +128,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     if (typeof handler !== "function") failUI("INVALID_ARGUMENT", "handler");
     const actions = listenerOptions(options);
 
+    state(wrapper);
     (node.events ??= new Map).set(id, handler);
     liveListeners.set(node.id, new WeakRef(node));
     queue(["listen", node.id, method, id, actions]);
@@ -136,7 +141,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     dispose(this: object) {
       const node = states.get(this);
 
-      if (node) {
+      if (node && !node.disposed) {
         queue(["dispose", node.id]);
         invalidate(node);
       }
@@ -146,6 +151,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
   function detachNode(this: object): void {
     const node = state(this);
 
+    roots.removed(node);
     detach(node);
     queue(["detach", node.id]);
   }
@@ -159,6 +165,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
       queue(["blur", state(this).id]);
     },
     addEventListener(this: object, type: string, handler: Handler, options?: EventOptions) {
+      state(this);
       const method = events.get(type);
 
       if (!method) failUI("UNSUPPORTED_EVENT", "addEventListener");
@@ -177,31 +184,23 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
       return workerStyle(() => state(this), queue);
     },
   });
-  const tree = treeMethods(state, queue);
+  const tree = treeMethods(state, wrapper => {
+    if (states.get(wrapper)?.stylesheet) failUI("CROSS_OWNER_NODE", "child");
+
+    return state(wrapper);
+  }, queue, node => roots.removed(node));
   const container = Object.assign(Object.create(base), tree);
 
-  for (const [kind, methods] of Object.entries(Methods)) {
-    let proto;
+  const special: Partial<Record<Kind, object>> = {
+    "SafeContainerElement": container,
+    "SafeElement"         : base,
+    "SafeTextNode"        : Object.assign(Object.create(life), { "detach": detachNode }),
+    "SafeStyleSheet"      : Object.create(life),
+  };
 
-    switch (kind) {
-      case "SafeContainerElement": {
-        proto = container;
-        break;
-      }
-      case "SafeElement": {
-        proto = base;
-        break;
-      }
-      case "SafeTextNode": {
-        proto = Object.assign(Object.create(life), { "detach": detachNode });
-        break;
-      }
-      case "SafeStyleSheet": {
-        proto = Object.create(life);
-        break;
-      }
-      default: { proto = Object.create(voidKinds.has(kind as Kind) ? base : container); }
-    }
+  for (const [kind, methods] of Object.entries(Methods)) {
+    const proto = special[kind as Kind] ??
+      Object.create(voidKinds.has(kind as Kind) ? base : container);
 
     for (const method of methods.split(" ").filter(Boolean)) {
       const property = method.slice(3);
@@ -213,15 +212,16 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
         if (method.startsWith("create")) {
           const name = method === "createItem" ? "createListItem" : method as Factory;
 
-          return factory(node.mount, name);
+          return factory(name);
         }
         const name = arguments_[0];
 
-        if (attribute && !isAttrKeySafe(name)) failUI("INVALID_ARGUMENT", property);
-        const key = attribute ? property + "/" + name : property;
+        if (attribute && !isAttrKeySafe(name)) failUI("INVALID_ARGUMENT", property.toLowerCase());
+        const outputValue = kind === "SafeOutputElement" && property === "Value";
+        const key = attribute ? property + "/" + name : (outputValue ? "Text" : property);
 
         if (method.startsWith("get")) {
-          if (property === "Text" && node.children?.length) return subtreeText(node);
+          if (key === "Text" && node.children?.length) return subtreeText(node);
 
           const initial = attribute ? undefined : (property === "Checked" ? false : "");
 
@@ -230,7 +230,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
         const value = setterValue(kind as Kind, property, arguments_[attribute ? 1 : 0], urls);
 
         queue(["set", node.id, method, attribute ? [name, value] : [value]]);
-        if (property === "Text" || (kind === "SafeOutputElement" && property === "Value")) {
+        if (property === "Text" || outputValue) {
           const children = node.children;
 
           node.children = undefined;
@@ -245,6 +245,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     }
     prototypes.set(kind as Kind, proto);
   }
+  bindWrapperMethods(new Set([life, ...prototypes.values()]));
   for (const proto of prototypes.values()) harden(proto);
 
   return {
@@ -254,22 +255,30 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
     },
     document(interactive, alias): Omit<SafeDocument, "dispose"> {
       requireString(alias);
-      const mount = roots.mount(alias, () => create("SafeContainerElement", 0));
+      const mount = (): State => roots.mount(alias, () => create("SafeContainerElement"));
       const root = roots.open(alias, mount, () => {
-        const node = create("SafeContainerElement", mount.id);
+        const node = create("SafeContainerElement");
 
         (node.values ??= new Map).set("Id", alias);
-        queue(["root", node.id, alias, mount.id]);
+        queue(["root", node.id, alias]);
 
         return node;
       });
       const gui = Object.create(null);
 
       for (const [method, operation] of Object.entries(tree)) {
-        gui[method] = operation.bind(mount.wrapper);
+        gui[method] = (...arguments_: object[]): void => {
+          const parent = mount();
+
+          try {
+            Reflect.apply(operation, parent.wrapper, arguments_);
+          } finally {
+            roots.releaseEmpty(parent);
+          }
+        };
       }
       for (const name of Object.keys(Factories) as Factory[]) {
-        gui[name] = (argument?: Primitive): object => factory(mount.id, name, argument);
+        gui[name] = (argument?: Primitive): object => factory(name, argument);
       }
       gui.getElement = (id: string): object | null => {
         requireString(id);
@@ -278,7 +287,7 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
           return root.wrapper;
         }
 
-        return findNode(mount, id);
+        return roots.getElement(alias, id);
       };
 
       return restrictUI(gui, interactive) as Omit<SafeDocument, "dispose">;

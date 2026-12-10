@@ -3,7 +3,7 @@ import type { ResponseMetadata } from "@/lib/permissions/safe-response.ts";
 import type { Lifecycle } from "../lifecycle-hooks.ts";
 import type { CheckedValues, EventSnapshot, UIOp } from "./ui-protocol.ts";
 
-export type Level = "trace" | "debug" | "info" | "warn" | "error";
+export type Level = "debug" | "info" | "warn" | "error";
 export type FetchResult = ResponseMetadata & { "handle": number | null };
 
 export type ReleaseBody = { "kind": "release-body"; "id": number };
@@ -24,7 +24,7 @@ export type ToWorker =
   | { "kind": "lifecycle"; "method": Lifecycle }
   | {
     "kind": "event"; "node": number; "listener": number;
-    "snapshot": EventSnapshot; "ackSeq": number; "checked"?: CheckedValues;
+    "target"?: number; "snapshot": EventSnapshot; "ackSeq": number; "checked"?: CheckedValues;
   }
   | { "kind": "checked"; "values": CheckedValues; "ackSeq": number }
   | { "kind": "reply"; "ticket": number; "value": Reply }

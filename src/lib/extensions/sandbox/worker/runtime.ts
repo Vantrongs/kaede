@@ -56,7 +56,6 @@ function capability(raw: string): unknown {
       };
 
       return {
-        "trace": bind("trace"),
         "debug": bind("debug"), "info" : bind("info"),
         "warn" : bind("warn"), "error": bind("error"),
       };
