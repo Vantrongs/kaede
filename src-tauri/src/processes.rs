@@ -20,6 +20,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_shellx::{process::Command, ShellExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
+const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize)]
@@ -100,7 +101,7 @@ fn into_line(bytes: &[u8]) -> String {
     line
 }
 
-fn flush_output<R: tauri::Runtime>(
+async fn flush_output<R: tauri::Runtime>(
     app: &'static AppHandle<R>,
     token: &str,
     pid: u32,
@@ -121,7 +122,8 @@ fn flush_output<R: tauri::Runtime>(
                 stream,
                 lines: std::mem::take(pending),
             },
-        );
+        )
+        .await;
     }
 }
 
@@ -133,7 +135,7 @@ pub async fn spawn_process<R: tauri::Runtime>(
     let child = Arc::new(SharedChild::spawn(&mut command.into()).map_err(|e| e.to_string())?);
     let pid = child.id();
     let stdin = Arc::new(AsyncMutex::new(child.take_stdin().expect("piped stdin")));
-    let mut output = ProcessOutput::start(&child).map_err(|e| {
+    let output = ProcessOutput::start(&child).map_err(|e| {
         let _ = child.kill();
         let _ = child.wait();
         e.to_string()
@@ -157,73 +159,91 @@ pub async fn spawn_process<R: tauri::Runtime>(
         },
     );
 
-    let (token, kind) = (spec.token, dto.kind.clone());
-    tauri::async_runtime::spawn(async move {
-        let mut stdout_pending: Vec<String> = Vec::new();
-        let mut stderr_pending: Vec<String> = Vec::new();
+    tauri::async_runtime::spawn(forward_events(
+        app,
+        spec.token,
+        pid,
+        dto.kind.clone(),
+        output,
+    ));
+    Ok(dto)
+}
 
-        let mut interval = tokio::time::interval(TICK);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+async fn forward_events<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
+    token: String,
+    pid: u32,
+    kind: String,
+    mut output: ProcessOutput,
+) {
+    let mut stdout_pending: Vec<String> = Vec::new();
+    let mut stderr_pending: Vec<String> = Vec::new();
 
-        let mut pending_bytes = 0;
-        loop {
-            tokio::select! {
-                event = output.next() => match event {
-                    Some((stream, Ok(line))) => {
-                        pending_bytes += line.len() + 1;
-                        if stream == "stdout" { stdout_pending.push(line); } else { stderr_pending.push(line); }
-                        if pending_bytes < 64 * 1024 { continue; }
-                    }
-                    Some((_, Err(message))) => {
-                        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-                        let _ = emit(app, "process-error", ErrorPayload { token: token.clone(), pid, message });
-                    }
-                    None => break,
-                },
-                _ = interval.tick(), if pending_bytes > 0 => {}
-            }
-            flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-            pending_bytes = 0;
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut pending_bytes = 0;
+    let mut errors = Vec::new();
+    loop {
+        tokio::select! {
+            event = output.next() => match event {
+                Some((stream, Ok(line))) => {
+                    pending_bytes += line.len() + 1;
+                    if stream == "stdout" { stdout_pending.push(line); } else { stderr_pending.push(line); }
+                    if pending_bytes < OUTPUT_BATCH_BYTES { continue; }
+                }
+                Some((_, Err(message))) => {
+                    // The other pipe may still have output after this reader fails.
+                    errors.push(message);
+                }
+                None => break,
+            },
+            _ = interval.tick(), if pending_bytes > 0 => {}
         }
-        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-        let status = output.status.take().expect("output ends after child exit");
-        drop(output);
-        app.state::<ProcessRegistry>().remove_exited(pid, &token);
-        let (code, signal) = match status {
-            Ok(status) => {
-                #[cfg(unix)]
-                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-                #[cfg(not(unix))]
-                let signal = None;
-                (status.code(), signal)
-            }
-            Err(message) => {
-                let _ = emit(
-                    app,
-                    "process-error",
-                    ErrorPayload {
-                        token: token.clone(),
-                        pid,
-                        message,
-                    },
-                );
-                (None, None)
-            }
-        };
+        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending).await;
+        pending_bytes = 0;
+    }
+    flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending).await;
+    let status = output.status.take().expect("output ends after child exit");
+    drop(output);
+    app.state::<ProcessRegistry>().remove_exited(pid, &token);
+    let (code, signal) = match status {
+        Ok(status) => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal = None;
+            (status.code(), signal)
+        }
+        Err(message) => {
+            errors.push(message);
+            (None, None)
+        }
+    };
+    for message in errors {
         let _ = emit(
             app,
-            "process-exited",
-            ExitPayload {
-                token,
+            "process-error",
+            ErrorPayload {
+                token: token.clone(),
                 pid,
-                kind,
-                code,
-                signal,
+                message,
             },
-        );
-    });
-
-    Ok(dto)
+        )
+        .await;
+    }
+    let _ = emit(
+        app,
+        "process-exited",
+        ExitPayload {
+            token,
+            pid,
+            kind,
+            code,
+            signal,
+        },
+    )
+    .await;
 }
 
 #[tauri::command]
@@ -446,6 +466,105 @@ impl ProcessRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn output_flood_yields_to_a_reply_and_delivers_final_events_in_order() {
+        use crate::ipc_dispatch::{
+            tests::{invoke, queued_dispatcher},
+            MAX_OUTPUT_BATCHES,
+        };
+        use tauri::{
+            ipc::InvokeResponse,
+            test::{mock_builder, mock_context, noop_assets, MockRuntime},
+            Listener,
+        };
+
+        static APP: std::sync::OnceLock<AppHandle<MockRuntime>> = std::sync::OnceLock::new();
+        let (dispatcher, tasks, workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(ProcessRegistry::default())
+            .manage(dispatcher)
+            .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        for event in ["process-output", "process-error", "process-exited"] {
+            let sent = sent.clone();
+            app.listen(event, move |message| {
+                let payload: Value = serde_json::from_str(message.payload()).unwrap();
+                let value = match event {
+                    "process-output" => payload["lines"][0].as_str().unwrap().trim_end(),
+                    "process-error" => payload["message"].as_str().unwrap(),
+                    _ => event,
+                };
+                sent.send(value.to_owned()).unwrap();
+            });
+        }
+
+        let count = MAX_OUTPUT_BATCHES * 2;
+        let (tx, lines) = mpsc::channel(count + 2);
+        tx.try_send(("stderr", Err("pipe failed".into()))).unwrap();
+        let padding = " ".repeat(OUTPUT_BATCH_BYTES);
+        for i in 0..count {
+            let line = format!("{i}{padding}");
+            tx.try_send(("stdout", Ok(line))).unwrap();
+        }
+        tx.try_send(("stdout", Ok("last line".into()))).unwrap();
+        drop(tx);
+        let (done, exit) = oneshot::channel();
+        done.send(Ok(ExitStatus::default())).unwrap();
+        let output = ProcessOutput {
+            lines,
+            exit,
+            status: None,
+            deadline: tokio::time::Instant::now(),
+        };
+        let mut forward = std::pin::pin!(forward_events(
+            handle,
+            "token".into(),
+            1,
+            "test".into(),
+            output
+        ));
+        assert!(futures_util::poll!(&mut forward).is_pending());
+
+        invoke(
+            window.as_ref(),
+            "hash_request_md5",
+            b"abc".to_vec().into(),
+            move |reply| {
+                let InvokeResponse::Ok(body) = reply else {
+                    panic!("hash failed")
+                };
+                sent.send(body.deserialize::<String>().unwrap()).unwrap();
+            },
+        );
+        workers.try_recv().unwrap().await;
+        tasks.try_recv().unwrap()();
+        let first = (0..MAX_OUTPUT_BATCHES)
+            .map(|i| i.to_string())
+            .chain(std::iter::once("900150983cd24fb0d6963f7d28e17f72".into()));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            first.collect::<Vec<_>>()
+        );
+
+        while futures_util::poll!(&mut forward).is_pending() {
+            tasks.try_recv().unwrap()();
+        }
+        tasks.try_recv().unwrap()();
+        let remaining = (MAX_OUTPUT_BATCHES..count)
+            .map(|i| i.to_string())
+            .chain(["last line", "pipe failed", "process-exited"].map(String::from));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            remaining.collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn expired_drain_delivers_all_queued_lines() {
         let (tx, lines) = mpsc::channel(2);

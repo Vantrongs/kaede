@@ -114,39 +114,43 @@ impl StagingDirectory {
             }
         };
         let path = directory.path().join(name);
-        match std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                let marker = tempfile::TempPath::from_path(path);
-                let identity = Arc::new(same_file::Handle::from_file(file)?);
-                transfers.insert(
-                    identity.clone(),
-                    Transfer {
-                        entry: entry.clone(),
-                        done: watch::channel(false).0,
-                    },
-                );
-                Ok(Claim::Owner(Owner {
-                    stage: stage.clone(),
-                    marker: Some((identity, marker)),
-                }))
-            }
+        let create = || {
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        };
+        let file = match create() {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let identity = same_file::Handle::from_path(path)?;
-                let transfer = transfers
-                    .get(&identity)
-                    .ok_or_else(|| std::io::Error::other("Missing download owner"))?;
-                Ok(Claim::Waiting {
-                    matches: transfer.entry.same_transfer(entry),
-                    done: transfer.done.subscribe(),
-                })
+                let identity = same_file::Handle::from_path(&path)?;
+                if let Some(transfer) = transfers.get(&identity) {
+                    return Ok(Claim::Waiting {
+                        matches: transfer.entry.same_transfer(entry),
+                        done: transfer.done.subscribe(),
+                    });
+                }
+                // Creation, registration and retirement all hold this lock, so
+                // a marker without a transfer survived an earlier cleanup.
+                drop(identity);
+                std::fs::remove_file(&path)?;
+                create()?
             }
-            Err(e) => Err(e),
-        }
+            result => result?,
+        };
+        let marker = tempfile::TempPath::from_path(path);
+        let identity = Arc::new(same_file::Handle::from_file(file)?);
+        transfers.insert(
+            identity.clone(),
+            Transfer {
+                entry: entry.clone(),
+                done: watch::channel(false).0,
+            },
+        );
+        Ok(Claim::Owner(Owner {
+            stage: stage.clone(),
+            marker: Some((identity, marker)),
+        }))
     }
 }
 impl Drop for StagingDirectory {
@@ -1538,6 +1542,30 @@ mod tests {
 
     #[tokio::test]
     async fn marker_removal_failure_preserves_the_transfer_result() {
+        fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
+            #[cfg(unix)]
+            let protected = {
+                use std::os::unix::fs::MetadataExt;
+                if marker.metadata().unwrap().uid() == 0 {
+                    // Root bypasses directory write permissions.
+                    let held = marker.with_extension("held");
+                    std::fs::rename(&marker, &held).unwrap();
+                    return Box::new(move || std::fs::rename(held, marker).unwrap());
+                }
+                marker.parent().unwrap().to_owned()
+            };
+            #[cfg(not(unix))]
+            let protected = marker.clone();
+            let original = protected.metadata().unwrap().permissions();
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&protected, readonly).unwrap();
+            Box::new(move || {
+                std::fs::set_permissions(protected, original).unwrap();
+                assert!(marker.is_file());
+            })
+        }
+
         for (size, cancel_early) in [(2, false), (3, false), (2, true)] {
             let root = tempfile::tempdir().unwrap();
             let staging = StagingDirectory::open(root.path()).unwrap();
@@ -1554,7 +1582,7 @@ mod tests {
             };
             let (flag, mut cancel) = CancelSignal::channel();
             let progress = Progress::default();
-            let (result, mut waiter) = tokio::join!(
+            let (result, (mut waiter, unblock)) = tokio::join!(
                 download_one(&client, &entry, &progress, &mut cancel),
                 async {
                     let (socket, _) = accept_request(&listener).await;
@@ -1571,13 +1599,13 @@ mod tests {
                         .unwrap()
                         .path()
                         .join("item");
-                    std::fs::remove_file(marker).unwrap();
+                    let unblock = block_unlink(marker);
                     if cancel_early {
                         flag.send_replace(true);
                     } else {
                         respond(socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
                     }
-                    done
+                    (done, unblock)
                 }
             );
             waiter.changed().await.unwrap();
@@ -1588,8 +1616,19 @@ mod tests {
                 assert!(matches!(result, Err(DownloadError::Integrity(_))));
             } else {
                 result.unwrap();
-                assert_eq!(std::fs::read(path).unwrap(), b"ok");
+                assert_eq!(std::fs::read(&path).unwrap(), b"ok");
             }
+
+            unblock();
+            let name = path.file_name().unwrap();
+            let expected = entry.validate().unwrap();
+            let Claim::Owner(_takeover) = staging.claim(name, &expected).unwrap() else {
+                panic!("orphaned marker still has an owner");
+            };
+            assert!(matches!(
+                staging.claim(name, &expected).unwrap(),
+                Claim::Waiting { matches: true, .. }
+            ));
         }
     }
 

@@ -4,6 +4,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     future::Future,
+    panic::{catch_unwind, AssertUnwindSafe},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,6 +13,7 @@ use tauri::{
     ipc::{Channel, InvokeError, InvokeResponseBody, IpcResponse},
     AppHandle, Emitter, Manager,
 };
+use tokio::sync::Semaphore;
 
 type Task = Box<dyn FnOnce() + Send>;
 type Post = Arc<dyn Fn(Task) -> tauri::Result<()> + Send + Sync>;
@@ -33,6 +35,7 @@ fn next_id() -> u64 {
 }
 
 const MAX_DRAIN_BATCH: usize = 64;
+pub(super) const MAX_OUTPUT_BATCHES: usize = 8;
 const DRAIN_PAUSE: Duration = Duration::from_millis(8);
 const WAKE_RETRY_DELAY: Duration = Duration::from_millis(16);
 
@@ -49,6 +52,7 @@ struct Pending {
 pub(super) struct Queue {
     wake: Post,
     pending: Mutex<Pending>,
+    output_slots: Semaphore,
 }
 
 struct Drain<'a>(&'a Arc<Queue>);
@@ -70,7 +74,26 @@ impl Drop for Drain<'_> {
     }
 }
 
+fn run_callback(context: &str, action: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(action)) {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic");
+        log::error!("{context} panicked: {message}");
+    }
+}
+
 impl Queue {
+    fn new(wake: Post) -> Arc<Self> {
+        Arc::new(Self {
+            wake,
+            pending: Mutex::default(),
+            output_slots: Semaphore::new(MAX_OUTPUT_BATCHES),
+        })
+    }
+
     fn push(self: &Arc<Self>, task: Task) -> tauri::Result<()> {
         if self.enqueue(task)? {
             self.schedule();
@@ -130,7 +153,7 @@ impl Queue {
             };
             delivered += 1;
             drop(pending);
-            action();
+            run_callback("IPC action", action);
             pending = self.pending.lock().unwrap();
         }
     }
@@ -145,10 +168,7 @@ pub(super) struct Dispatcher {
 impl Dispatcher {
     fn new(wake: Post, spawn: impl Fn(Work) + Send + Sync + 'static) -> Self {
         Self {
-            queue: Arc::new(Queue {
-                wake,
-                pending: Mutex::default(),
-            }),
+            queue: Queue::new(wake),
             spawn: Arc::new(spawn),
         }
     }
@@ -161,12 +181,17 @@ impl Dispatcher {
 
     pub(super) fn shutdown(&self) {
         self.queue.pending.lock().unwrap().closed = true;
+        self.queue.output_slots.close();
         self.queue.drain(false);
         let pending = REPLIES.take();
         for respond in pending.into_values() {
-            respond(Err("Application exiting".into()));
+            run_callback("IPC shutdown responder", || {
+                respond(Err("Application exiting".into()))
+            });
         }
-        drop(CHANNELS.take());
+        for channel in CHANNELS.take().into_values() {
+            run_callback("IPC shutdown channel cleanup", || drop(channel));
+        }
     }
 
     pub(super) fn dispatch<R, T, F>(
@@ -188,13 +213,27 @@ impl Dispatcher {
     }
 }
 
-pub(super) fn emit<R: tauri::Runtime>(
+pub(super) async fn emit<R: tauri::Runtime>(
     app: &'static AppHandle<R>,
     event: &'static str,
     payload: impl serde::Serialize,
 ) -> tauri::Result<()> {
+    let dispatcher = app.state::<Dispatcher>().inner();
+    let permit = if event == "process-output" {
+        Some(
+            dispatcher
+                .queue
+                .output_slots
+                .acquire()
+                .await
+                .map_err(|_| tauri::Error::FailedToReceiveMessage)?,
+        )
+    } else {
+        None
+    };
     let json = serde_json::to_string(&payload)?;
-    app.state::<Dispatcher>().queue.push(Box::new(move || {
+    dispatcher.queue.push(Box::new(move || {
+        let _permit = permit;
         if let Err(error) = app.emit_str(event, json) {
             log::warn!("Failed to emit {event}: {error}");
         }
@@ -380,13 +419,20 @@ pub(super) mod tests {
         (post, tasks)
     }
 
+    pub(crate) fn queued_dispatcher() -> (Dispatcher, mpsc::Receiver<Task>, mpsc::Receiver<Work>) {
+        let (wake, tasks) = event_queue();
+        let (submit, workers) = mpsc::channel();
+        (
+            Dispatcher::new(wake, move |work| submit.send(work).unwrap()),
+            tasks,
+            workers,
+        )
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn run_turn(actions: impl IntoIterator<Item = impl FnOnce() + Send + 'static>) {
         let (wake, tasks) = event_queue();
-        let queue = Arc::new(Queue {
-            wake,
-            pending: Mutex::default(),
-        });
+        let queue = Queue::new(wake);
         for action in actions {
             queue.push(Box::new(action)).unwrap();
         }
@@ -414,10 +460,7 @@ pub(super) mod tests {
             Err(tauri::Error::AssetNotFound("delivery".into()))
         });
         let (post, tasks) = event_queue();
-        let queue = Arc::new(Queue {
-            wake: post,
-            pending: Mutex::default(),
-        });
+        let queue = Queue::new(post);
         let proxy = worker_channel(native, queue, Delivery::Wait);
         let worker = thread::spawn(move || {
             entered.wait();
@@ -439,10 +482,7 @@ pub(super) mod tests {
     #[test]
     fn latest_update_during_delivery_precedes_reply() {
         let (wake, tasks) = event_queue();
-        let queue = Arc::new(Queue {
-            wake,
-            pending: Mutex::default(),
-        });
+        let queue = Queue::new(wake);
         let rendezvous = Arc::new(Barrier::new(2));
         let sending = rendezvous.clone();
         let (sent, events) = mpsc::channel();
@@ -479,31 +519,96 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn panicking_action_reschedules_queued_work() {
+    fn panicking_action_does_not_escape_the_drain() {
         let (wake, tasks) = event_queue();
-        let queue = Arc::new(Queue {
-            wake,
-            pending: Mutex::default(),
-        });
+        let queue = Queue::new(wake);
         let (sent, received) = mpsc::channel();
         queue.push(Box::new(|| panic!("action failed"))).unwrap();
         queue
             .push(Box::new(move || sent.send(()).unwrap()))
             .unwrap();
 
-        let drain = tasks.try_recv().unwrap();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(drain)).is_err());
-        tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+        tasks.try_recv().unwrap()();
         received.try_recv().unwrap();
+    }
+
+    #[test]
+    fn shutdown_continues_after_responder_and_channel_panics() {
+        struct PanicOnDrop(mpsc::Sender<()>);
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                panic!("channel cleanup failed");
+            }
+        }
+
+        let (wake, _tasks) = event_queue();
+        let dispatcher = Dispatcher::new(wake, |_| unreachable!());
+        let (replies, received) = mpsc::channel();
+        let (drops, dropped) = mpsc::channel();
+        for id in 0..2 {
+            let replies = replies.clone();
+            REPLIES.with_borrow_mut(|pending| {
+                pending.insert(
+                    id,
+                    Box::new(move |reply| {
+                        replies.send(reply.unwrap_err().0).unwrap();
+                        panic!("responder failed");
+                    }),
+                )
+            });
+            let guard = PanicOnDrop(drops.clone());
+            CHANNELS.with_borrow_mut(|channels| {
+                channels.insert(
+                    id,
+                    Channel::new(move |_| {
+                        let _keep_alive = &guard;
+                        Ok(())
+                    }),
+                )
+            });
+        }
+
+        dispatcher.shutdown();
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["Application exiting"; 2]
+        );
+        assert_eq!(dropped.try_iter().count(), 2);
+        assert!(REPLIES.with_borrow(HashMap::is_empty));
+        assert!(CHANNELS.with_borrow(HashMap::is_empty));
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_backpressured_output() {
+        static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
+            std::sync::OnceLock::new();
+        let (dispatcher, _tasks, _workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(dispatcher.clone())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        for i in 0..MAX_OUTPUT_BATCHES {
+            emit(handle, "process-output", i).await.unwrap();
+        }
+        let mut blocked = std::pin::pin!(emit(handle, "process-output", MAX_OUTPUT_BATCHES));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        dispatcher.shutdown();
+        assert!(matches!(
+            blocked.await,
+            Err(tauri::Error::FailedToReceiveMessage)
+        ));
+        assert_eq!(
+            dispatcher.queue.output_slots.available_permits(),
+            MAX_OUTPUT_BATCHES
+        );
     }
 
     #[tokio::test]
     async fn reliable_actions_remain_ordered_across_drain_turns() {
         let (wake, tasks) = event_queue();
-        let queue = Arc::new(Queue {
-            wake,
-            pending: Mutex::default(),
-        });
+        let queue = Queue::new(wake);
         let (sent, received) = mpsc::channel();
         let count = MAX_DRAIN_BATCH * 2 + 1;
         for index in 0..count {
@@ -521,7 +626,7 @@ pub(super) mod tests {
         }
     }
 
-    fn invoke(
+    pub(crate) fn invoke(
         view: &tauri::Webview<tauri::test::MockRuntime>,
         cmd: &str,
         body: tauri::ipc::InvokeBody,
