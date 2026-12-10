@@ -163,7 +163,9 @@ test("a decorated child returned after native exit credits its actual lifetime o
   expect(instanceStates[id].playTime).toBe(initial + 100);
 });
 
-test.each(["exit", "kill"])("%s retains ownership until the after hook settles", async mode => {
+const exitModes = ["exit", "kill", "registry miss"];
+
+test.each(exitModes)("%s retains ownership until the after hook settles", async mode => {
   const { launchInstance, closeInstance, launches } = GlobalInternals.instanceContext!;
   const clock = spyOn(performance, "now").mockReturnValue(100);
   const entered = Promise.withResolvers<void>();
@@ -181,10 +183,13 @@ test.each(["exit", "kill"])("%s retains ownership until the after hook settles",
   clock.mockReturnValue(800);
   const token = activeRun(id)!.process.token;
 
-  const closing = mode === "kill" ? closeInstance(id) : undefined;
+  if (mode === "registry miss") nativeKill.mockImplementationOnce(pid => {
+    throw new Error(`no managed process with pid ${pid}`);
+  });
+  const closing = mode === "exit" ? undefined : closeInstance(id);
 
   await Bun.sleep(0);
-  exit(token, mode === "exit" ? 1 : 0);
+  exit(token, mode === "kill" ? 0 : 1);
   await closing;
   expect(activeRun(id)).toBeUndefined();
   expect(instanceStates[id].playTime).toBe(initial + 700);

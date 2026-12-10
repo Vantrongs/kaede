@@ -53,12 +53,16 @@ export async function stopMinecraftProcess(
   } catch (error) {
     const reason = error instanceof Error ? error.message : error;
 
-    if (!exit || (reason !== "no managed process" &&
-      reason !== `no managed process with pid ${process.pid}`)) {
-      log.error(__PRE_BUNDLED_FILENAME__, `Failed to kill ${process.pid}:`, Errors.prettify(error));
+    const missing = reason === "no managed process" ||
+      reason === `no managed process with pid ${process.pid}`;
 
-      return false;
+    if (missing) {
+      if (exit) await exit;
+    } else {
+      log.error(__PRE_BUNDLED_FILENAME__, `Failed to kill ${process.pid}:`, Errors.prettify(error));
     }
+
+    return false;
   }
   if (exit) await exit;
 

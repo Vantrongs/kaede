@@ -21,10 +21,11 @@ type Run = {
 } & ({ "kind": "running" } | { "kind": "stopping"; "closed": Promise<boolean> });
 type SpawnObserver = (process: MinecraftProcessType, startedAt?: number) => void;
 type Launch = {
-  "kind"    : "launching";
-  "statuses": LauncherStatusesType;
-  "exited"  : boolean;
-  "observe"?: SpawnObserver;
+  "kind"     : "launching";
+  "statuses" : LauncherStatusesType;
+  "exited"   : boolean;
+  "observe"? : SpawnObserver;
+  "stopping"?: Promise<boolean>;
 };
 
 type Operation = Install | Run | Launch;
@@ -43,61 +44,28 @@ export function takeLaunchObserver(
   return observer;
 }
 
-type StopHandler = { "process": MinecraftProcessType; "stop": () => Promise<boolean> };
-type StopDecision = { "process": MinecraftProcessType; "result": Promise<boolean> };
-const stopHandlers = shallowReactive(new WeakMap<LauncherStatusesType, StopHandler[]>);
-// True records a request made before a child was available to decide it.
-const cancellations = new WeakMap<LauncherStatusesType, true | StopDecision>;
+const cancelled = new WeakSet<LauncherStatusesType>;
 
-export function launchCancellation(
-  statuses: LauncherStatusesType, child?: MinecraftProcessType,
-): true | Promise<boolean> | undefined {
-  const decision = cancellations.get(statuses);
-
-  if (decision === true) return true;
-  if (!child || decision?.process === child) return decision?.result;
+export function cancelLaunch(statuses: LauncherStatusesType): void {
+  cancelled.add(statuses);
 }
 
-export function cancelLaunch(statuses: LauncherStatusesType): true | Promise<boolean> {
-  const pending = cancellations.get(statuses);
-
-  if (pending && pending !== true) return pending.result;
-  const handlers = stopHandlers.get(statuses);
-  const selected = activeRun(statuses.instanceId)?.process;
-  const handler = handlers?.find(candidate => candidate.process === selected) ??
-    handlers?.[handlers.length - 1];
-
-  if (!handler) {
-    cancellations.set(statuses, true);
-
-    return true;
-  }
-  const result = Promise.resolve().then(handler.stop)
-    .then(stopped => {
-      if (!stopped) cancellations.delete(statuses);
-
-      return stopped;
-    });
-
-  cancellations.set(statuses, { "process": handler.process, result });
-
-  return result;
+export function launchCancelled(statuses: LauncherStatusesType): boolean {
+  return cancelled.has(statuses);
 }
 
-export function hasLaunchProcess(statuses: LauncherStatusesType): boolean {
-  return stopHandlers.has(statuses);
+export function consumeLaunchCancel(statuses: LauncherStatusesType): boolean {
+  return cancelled.delete(statuses);
 }
 
-export function onLaunchCancel(statuses: LauncherStatusesType, handler: StopHandler): () => void {
-  stopHandlers.set(statuses, [...(stopHandlers.get(statuses) ?? []), handler]);
-  if (cancellations.get(statuses) === true) cancelLaunch(statuses);
+export function launchStop(
+  id: string, statuses: LauncherStatusesType, child: MinecraftProcessType,
+): Promise<boolean> | undefined {
+  const op = operations.get(id);
 
-  return () => {
-    const remaining = stopHandlers.get(statuses)?.filter(candidate => candidate !== handler);
-
-    if (remaining?.length) stopHandlers.set(statuses, remaining);
-    else stopHandlers.delete(statuses);
-  };
+  if (op?.statuses !== statuses) return;
+  if (op.kind === "stopping" && op.process === child) return op.closed;
+  if (op.kind === "launching" && op.exited) return op.stopping;
 }
 
 export const Launches = reactive<Record<string, LauncherStatusesType>>({});
@@ -135,28 +103,33 @@ export function beginLaunch(id: string, observe?: SpawnObserver): LauncherStatus
 }
 
 export async function finishLaunch(id: string, statuses: LauncherStatusesType): Promise<void> {
-  const decision = launchCancellation(statuses);
-  const cancelled = decision === true || (decision && await decision);
-  const op = operations.get(id);
+  try {
+    let op = operations.get(id);
 
-  if (!op || op.kind === "installing" || op.statuses !== statuses) return;
-
-  stopHandlers.delete(statuses);
-  if (op.kind === "launching") {
-    if (cancelled || (op.exited && statuses.current !== LaunchStatus.Errors.UnhandledError)) {
-      statuses.current = LaunchStatus.General.Aborted;
+    while (op?.kind === "stopping" && op.statuses === statuses) {
+      await op.closed;
+      op = operations.get(id);
     }
+    if (!op || op.kind === "installing" || op.statuses !== statuses) return;
+    if (op.kind === "launching") {
+      const stopped = op.stopping ? await op.stopping : false;
 
-    statuses.launching = 0;
-    operations.delete(id);
-  } else {
-    op.launchPending = false;
-    if (op.kind === "running") {
+      if (operations.get(id) !== op) return;
+      if (launchCancelled(statuses) || stopped ||
+        (op.exited && statuses.current !== LaunchStatus.Errors.UnhandledError)) {
+        statuses.current = LaunchStatus.General.Aborted;
+      }
+      statuses.launching = 0;
+      operations.delete(id);
+    } else {
+      op.launchPending = false;
       statuses.launching = 2;
       if (statuses.current !== LaunchStatus.Errors.UnhandledError) {
         statuses.current = LaunchStatus.General.Success;
       }
     }
+  } finally {
+    cancelled.delete(statuses);
   }
 }
 
@@ -226,10 +199,7 @@ export function stopRun(id: string, stop: (run: Run) => Promise<boolean>): Promi
   if (run.kind === "stopping") return run.closed;
   const closed = Promise.resolve().then(() => stop(stopping))
     .finally(() => {
-      if (operations.get(id) === stopping) {
-        if (!stopping.launchPending) run.statuses.launching = 2;
-        operations.set(id, { ...run, "launchPending": stopping.launchPending });
-      }
+      if (operations.get(id) === stopping) operations.set(id, run);
     });
   const stopping: Run = { ...run, "kind": "stopping", closed };
 
@@ -245,7 +215,10 @@ export function finishRun(id: string, token: string): void {
     run.exit?.resolve();
     run.statuses.current = LaunchStatus.General.Aborted;
     if (run.launchPending) {
-      operations.set(id, { "kind": "launching", "statuses": run.statuses, "exited": true });
+      operations.set(id, {
+        "kind"    : "launching", "statuses": run.statuses, "exited"  : true,
+        "stopping": run.kind === "stopping" ? run.closed : undefined,
+      });
     } else {
       run.statuses.launching = 0;
       operations.delete(id);

@@ -28,7 +28,7 @@ import Patches from "@/lib/launcher/scopes/patches";
 import { spawnMinecraft } from "@/lib/launcher/scopes/spawn-minecraft.ts";
 import { log } from "@/lib/logging/log.ts";
 import { repairLegacyMrpack } from "@/lib/modrinth/install-mrpack.ts";
-import { launchCancellation } from "@/states/instance-operation.ts";
+import { launchCancelled } from "@/states/instance-operation.ts";
 import type { InstanceStateType } from "@/types/application/instance-states.type.ts";
 import type {
   LaunchResponseType,
@@ -189,7 +189,7 @@ export async function handleLaunch({
     "arguments": Array<string>;
   } = await LaunchCommands.createCommand({ necessaries, finalizedPatch });
 
-  if (launchCancellation(statuses)) return failed;
+  if (launchCancelled(statuses)) return failed;
 
   return LaunchCommands.spawnMinecraft({
     command,

@@ -13,7 +13,7 @@ import { activeRun, cancelLaunch } from "@/states/instance-operation.ts";
 import type { MinecraftProcessType } from "@/types/launcher/launch/launch-response.type.ts";
 
 import {
-  exit, id, listProcesses, nativeKill, noop, prepareAndSpawn, useInstanceContextHarness,
+  exit, id, listProcesses, nativeKill, noop, useInstanceContextHarness,
 } from "./instance-context-harness.ts";
 import { launchHooks } from "./launch-extension-fixture.ts";
 
@@ -214,59 +214,69 @@ test("distinct unmanaged PIDs sharing a token each settle once", async () => {
   expect(instanceStates[id].playTime).toBe(initial + 100);
 });
 
-test.each(["approve", "veto"])("Stop reaches a nested launch before its after hook ends (%s)",
-  async decision => {
-    const { launchInstance, launches } = GlobalInternals.instanceContext!;
-    const hooks = getHooks().onMinecraftLaunch;
-    const entered = Promise.withResolvers<MinecraftProcessType>();
-    const release = Promise.withResolvers<void>();
-    const beforeKill = mock(async () => (decision === "approve"
-      ? { "status": "continue" as const } : { "status": "stop" as const, "response": undefined }));
-    const kills = nativeKill.mock.calls.length;
+test.each([
+  ["nested after hook", true],
+  ["nested after hook", false],
+  ["after nested spawn returns", true],
+] as const)("Stop during %s waits for selection (approved %p)", async (timing, approved) => {
+  const { launchInstance, launches } = GlobalInternals.instanceContext!;
+  const { "onMinecraftLaunch": hooks, onMinecraftKill } = getHooks();
+  const children: Array<MinecraftProcessType> = [];
+  const ready = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const beforeKill = mock<typeof onMinecraftKill.before[number]>(async () => (approved
+    ? { "status": "continue" as const } : { "status": "stop" as const, "response": undefined }));
+  const kills = nativeKill.mock.calls.length;
 
-    getHooks().onMinecraftKill.before.push(beforeKill);
-    hooks.before.push(async options => {
-      hooks.before.pop();
-      const response = await spawnMinecraft({ ...options, "onClose": noop, "onInput": noop });
+  function pause(): Promise<void> {
+    ready.resolve();
 
-      return { "status": "stop", response };
-    });
-    hooks.after.push(async ({ process }) => {
-      entered.resolve(process);
-      await release.promise;
-    });
-    const launch = launchInstance(id);
-    const child = await entered.promise;
+    return release.promise;
+  }
 
-    try {
-      cancelLaunch(launches[id]);
-      cancelLaunch(launches[id]);
-      await Bun.sleep(0);
-      expect(beforeKill).toHaveBeenCalledTimes(1);
-      expect(beforeKill).toHaveBeenCalledWith(child);
-      expect(nativeKill).toHaveBeenCalledTimes(kills + (decision === "approve" ? 1 : 0));
-      release.resolve();
-      if (decision === "approve") {
-        await Bun.sleep(0);
-        const calls = prepareAndSpawn.mock.calls.length;
+  onMinecraftKill.before.push(beforeKill);
+  hooks.after.push(async ({ process }) => {
+    children.push(process);
+    if (children.length === 2 && timing === "nested after hook") await pause();
+  });
+  hooks.before.push(async options => {
+    hooks.before.pop();
+    const payload = { ...options, "onClose": noop, "onInput": noop };
+    const selected = await spawnMinecraft(payload);
 
-        await launchInstance(id);
-        expect(prepareAndSpawn).toHaveBeenCalledTimes(calls);
-        exit(child.token);
-      }
-      await launch;
-      const results = prepareAndSpawn.mock.results;
+    await spawnMinecraft(payload);
+    if (timing === "after nested spawn returns") await pause();
 
-      expect(await results[results.length - 1].value).toStrictEqual(decision === "approve"
-        ? { "success": false, "process": undefined } : { "success": true, "process": child });
-      expect(launches[id].current).toBe(decision === "approve"
-        ? LaunchStatus.General.Aborted : LaunchStatus.General.Success);
-      expect(activeRun(id)?.process).toBe(decision === "approve" ? undefined : child);
-      expect(nativeKill).toHaveBeenCalledTimes(kills + (decision === "approve" ? 1 : 0));
-    } finally {
-      exit(child.token);
-      release.resolve();
-      await launch;
+    return { "status": "stop", "response": selected };
+  });
+  const launched = mock(noop);
+  const launch = launchInstance(id).then(launched);
+
+  await ready.promise;
+  const [selected, helper] = children;
+
+  try {
+    expect(helper.pid).not.toBe(selected.pid);
+    cancelLaunch(launches[id]);
+    await Bun.sleep(0);
+    expect(activeRun(id)).toBeUndefined();
+    expect(beforeKill).not.toHaveBeenCalled();
+    expect(nativeKill).toHaveBeenCalledTimes(kills);
+    release.resolve();
+    await Bun.sleep(0);
+    expect(beforeKill.mock.calls).toEqual([[selected]]);
+    if (approved) {
+      expect(launched).not.toHaveBeenCalled();
+      exit(selected.token);
     }
-  },
-);
+    await launch;
+    expect(launches[id].current).toBe(approved
+      ? LaunchStatus.General.Aborted : LaunchStatus.General.Success);
+    expect(activeRun(id)?.process).toBe(approved ? undefined : selected);
+    expect(nativeKill.mock.calls.slice(kills)).toEqual(approved ? [[selected.pid]] : []);
+  } finally {
+    release.resolve();
+    for (const child of children) exit(child.token);
+    await launch;
+  }
+});

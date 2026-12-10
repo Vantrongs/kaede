@@ -33,8 +33,8 @@ import {
   commitPlaytime, excludedHelpers, missingRunHandlers, restoredRunTokens, startPlaytime,
 } from "@/states/instance.ts";
 import {
-  activeRun, beginLaunch, cancelLaunch, finishLaunch, Launches as launches,
-  onLaunchCancel, operation, stopRun,
+  activeRun, beginLaunch, consumeLaunchCancel, finishLaunch, Launches as launches,
+  operation, stopRun,
 } from "@/states/instance-operation.ts";
 import type {
   ProcessHandlersType,
@@ -161,8 +161,11 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
   };
   const select = (process: MinecraftProcessType, startedAt?: number): void => {
     adopt(instanceId, process, startedAt);
-    if (closedAt !== undefined) return finishSelectedProcess(instanceId, process, closedAt);
-    onLaunchCancel(statuses, { process, "stop": () => closeRun(instanceId, process) });
+    if (closedAt !== undefined) {
+      finishSelectedProcess(instanceId, process, closedAt);
+    } else if (activeRun(instanceId)?.process === process && consumeLaunchCancel(statuses)) {
+      void closeInstance(instanceId);
+    }
   };
 
   try {
@@ -205,7 +208,7 @@ async function closeInstance(instanceId: string): Promise<void> {
   const run = activeRun(instanceId);
 
   if (!run) return;
-  await (run.launchPending ? cancelLaunch(run.statuses) : closeRun(instanceId, run.process));
+  await closeRun(instanceId, run.process);
 }
 
 function closeRun(instanceId: string, process: MinecraftProcessType): Promise<boolean> {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { nextTick, reactive, type Ref } from "vue";
 
 import {
-  beginLaunch, finishLaunch, finishRun, launchCancellation, onLaunchCancel, recordRun,
+  beginLaunch, finishLaunch, finishRun, launchCancelled, recordRun,
 } from "@/states/instance-operation.ts";
 import type { MinecraftProcessType } from "@/types/launcher/launch/launch-response.type.ts";
 
@@ -76,7 +76,7 @@ test("Home disables Launch and Stop after process exit until launch hooks settle
 
   const process = { "token": "A" } as MinecraftProcessType;
 
-  onLaunchCancel(statuses, { process, "stop": async () => false });
+  statuses.downloads.total = 3;
   expect(view.bindings.unstoppable.value).toBe(false);
   recordRun("first", process, 5000, false);
   finishRun("first", "A");
@@ -134,7 +134,7 @@ test("confirmed Stop remembers cancellation after downloads have deregistered", 
   statuses.downloads.total = statuses.downloads.success = 1;
   await view.bindings.handleClose();
   expect(cancelAll).toHaveBeenCalledWith("first-download");
-  expect(launchCancellation(statuses)).toBe(true);
+  expect(launchCancelled(statuses)).toBe(true);
   finishLaunch("first", statuses);
   view.unmount();
 });

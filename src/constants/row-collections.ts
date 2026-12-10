@@ -39,22 +39,24 @@ async function toggleExtension(
   const entry = globalStates.extensions.list[index];
   const desiredEnabled = !entry.enabled;
 
-  if (confirmCommunityEnable && pendingEnable.has(extension.id)) return;
-  if (confirmCommunityEnable && desiredEnabled) {
-    pendingEnable.add(extension.id);
-    try {
+  const needsConfirmation = confirmCommunityEnable && desiredEnabled;
+  const { artifactSha256 } = extension;
+
+  if (needsConfirmation && pendingEnable.has(artifactSha256)) return;
+  try {
+    if (needsConfirmation) {
+      pendingEnable.add(artifactSha256);
       const { confirmEnable } = await import("@/lib/extensions/confirm-enable.ts");
 
       if (!await confirmEnable(extension)) return;
-    } finally {
-      pendingEnable.delete(extension.id);
     }
-  }
-
-  if (globalStates.extensions.enabled) {
-    await GlobalObject.libs.Extensions.setExtensionEnabled(extension, desiredEnabled, entry);
-  } else {
-    entry.enabled = desiredEnabled;
+    if (globalStates.extensions.enabled) {
+      await GlobalObject.libs.Extensions.setExtensionEnabled(extension, desiredEnabled, entry);
+    } else {
+      entry.enabled = desiredEnabled;
+    }
+  } finally {
+    if (needsConfirmation) pendingEnable.delete(artifactSha256);
   }
 }
 

@@ -17,7 +17,7 @@ import {
 
 useInstanceContextHarness();
 
-test.each(["spawn", "after hook", "cancel after adoption"])(
+test.each(["spawn", "after hook"])(
   "Stop during %s waits for the native exit", async timing => {
     const { launchInstance, closeInstance, launches } = GlobalInternals.instanceContext!;
     const entered = Promise.withResolvers<void>();
@@ -38,8 +38,7 @@ test.each(["spawn", "after hook", "cancel after adoption"])(
 
     if (timing !== "spawn") {
       await entered.promise;
-      if (timing === "after hook") closing = closeInstance(id);
-      else cancelLaunch(launches[id]);
+      closing = closeInstance(id);
       release.resolve();
     }
     await Bun.sleep(0);

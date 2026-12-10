@@ -12,7 +12,7 @@ import Instances from "@/lib/instances";
 import Fetching from "@/lib/launcher/scopes/fetching";
 import { log } from "@/lib/logging/log.ts";
 import { globalStates } from "@/states/global.ts";
-import { cancelLaunch, hasLaunchProcess, operation } from "@/states/instance-operation.ts";
+import { cancelLaunch, operation } from "@/states/instance-operation.ts";
 import type { LaunchContextType } from "@/types/launcher/launch/launch-context.type.ts";
 import type { CurrentInstanceType } from "@/types/launcher/meta/current-instance.type.ts";
 
@@ -34,7 +34,7 @@ const unstoppable = computed(() => {
 
   if (op.kind === "installing") return !op.cancel;
   if (op.kind === "launching") {
-    return op.exited || (op.statuses.downloads.total === 0 && !hasLaunchProcess(op.statuses));
+    return op.exited || op.statuses.downloads.total === 0;
   }
 
   return op.kind !== "running";
