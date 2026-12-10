@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use crate::ipc_dispatch::emit;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared_child::SharedChild;
@@ -15,7 +16,7 @@ use std::{
     io::{BufReader, Read, Write},
     process::{ChildStdin, ExitStatus},
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_shellx::{process::Command, ShellExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
@@ -66,7 +67,7 @@ pub struct ProcessDto {
     meta: Value,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutputPayload {
     token: String,
@@ -75,7 +76,7 @@ struct OutputPayload {
     lines: Vec<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ErrorPayload {
     token: String,
@@ -83,7 +84,7 @@ struct ErrorPayload {
     message: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExitPayload {
     token: String,
@@ -99,8 +100,8 @@ fn into_line(bytes: &[u8]) -> String {
     line
 }
 
-fn flush_output(
-    app: &AppHandle,
+fn flush_output<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
     token: &str,
     pid: u32,
     stdout: &mut Vec<String>,
@@ -111,7 +112,8 @@ fn flush_output(
             continue;
         }
 
-        let _ = app.emit(
+        let _ = emit(
+            app,
             "process-output",
             OutputPayload {
                 token: token.to_owned(),
@@ -123,13 +125,11 @@ fn flush_output(
     }
 }
 
-#[tauri::command]
-pub async fn spawn_process(
-    app: AppHandle,
-    registry: State<'_, ProcessRegistry>,
+pub async fn spawn_process<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
     spec: SpawnSpec,
 ) -> Result<ProcessDto, String> {
-    let command = build_command(&app, spec.program, spec.args, spec.cwd, spec.env)?;
+    let command = build_command(app, spec.program, spec.args, spec.cwd, spec.env)?;
     let child = Arc::new(SharedChild::spawn(&mut command.into()).map_err(|e| e.to_string())?);
     let pid = child.id();
     let stdin = Arc::new(AsyncMutex::new(child.take_stdin().expect("piped stdin")));
@@ -146,7 +146,7 @@ pub async fn spawn_process(
         meta: spec.meta.clone(),
     };
 
-    registry.0.lock().unwrap().insert(
+    app.state::<ProcessRegistry>().0.lock().unwrap().insert(
         pid,
         ProcessEntry {
             token: spec.token.clone(),
@@ -157,7 +157,7 @@ pub async fn spawn_process(
         },
     );
 
-    let (token, kind, app) = (spec.token, dto.kind.clone(), app.clone());
+    let (token, kind) = (spec.token, dto.kind.clone());
     tauri::async_runtime::spawn(async move {
         let mut stdout_pending: Vec<String> = Vec::new();
         let mut stderr_pending: Vec<String> = Vec::new();
@@ -175,17 +175,17 @@ pub async fn spawn_process(
                         if pending_bytes < 64 * 1024 { continue; }
                     }
                     Some((_, Err(message))) => {
-                        flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-                        let _ = app.emit("process-error", ErrorPayload { token: token.clone(), pid, message });
+                        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
+                        let _ = emit(app, "process-error", ErrorPayload { token: token.clone(), pid, message });
                     }
                     None => break,
                 },
                 _ = interval.tick(), if pending_bytes > 0 => {}
             }
-            flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
+            flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
             pending_bytes = 0;
         }
-        flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
+        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending);
         let status = output.status.take().expect("output ends after child exit");
         drop(output);
         app.state::<ProcessRegistry>().remove_exited(pid, &token);
@@ -198,7 +198,8 @@ pub async fn spawn_process(
                 (status.code(), signal)
             }
             Err(message) => {
-                let _ = app.emit(
+                let _ = emit(
+                    app,
                     "process-error",
                     ErrorPayload {
                         token: token.clone(),
@@ -209,7 +210,8 @@ pub async fn spawn_process(
                 (None, None)
             }
         };
-        let _ = app.emit(
+        let _ = emit(
+            app,
             "process-exited",
             ExitPayload {
                 token,
@@ -259,9 +261,8 @@ pub enum StdinData {
     Bytes(Vec<u8>),
 }
 
-#[tauri::command]
 pub async fn write_process(
-    registry: State<'_, ProcessRegistry>,
+    registry: &ProcessRegistry,
     pid: u32,
     data: StdinData,
 ) -> Result<(), String> {
@@ -303,9 +304,11 @@ pub struct RunResult {
     stderr: String,
 }
 
-#[tauri::command]
-pub async fn run_process(app: AppHandle, spec: RunSpec) -> Result<RunResult, String> {
-    let command = build_command(&app, spec.program, spec.args, spec.cwd, spec.env)?;
+pub async fn run_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    spec: RunSpec,
+) -> Result<RunResult, String> {
+    let command = build_command(app, spec.program, spec.args, spec.cwd, spec.env)?;
     let output = command.output().await.map_err(|e| e.to_string())?;
 
     Ok(RunResult {
@@ -316,8 +319,8 @@ pub async fn run_process(app: AppHandle, spec: RunSpec) -> Result<RunResult, Str
     })
 }
 
-fn build_command(
-    app: &AppHandle,
+fn build_command<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     program: Program,
     args: Vec<String>,
     cwd: Option<PathBuf>,

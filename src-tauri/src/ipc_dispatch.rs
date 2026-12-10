@@ -5,12 +5,12 @@ use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{
     ipc::{Channel, InvokeError, InvokeResponseBody, IpcResponse},
-    AppHandle,
+    AppHandle, Emitter, Manager,
 };
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -49,6 +49,25 @@ struct Pending {
 pub(super) struct Queue {
     wake: Post,
     pending: Mutex<Pending>,
+}
+
+struct Drain<'a>(&'a Arc<Queue>);
+
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.draining = false;
+        if !pending.actions.is_empty() && !pending.scheduled {
+            pending.scheduled = true;
+            drop(pending);
+            // Wry executes main-thread posts inline. Post the next turn from a worker.
+            let queue = self.0.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(DRAIN_PAUSE).await;
+                queue.schedule();
+            });
+        }
+    }
 }
 
 impl Queue {
@@ -94,6 +113,7 @@ impl Queue {
         // Declare the guard before the queue lock: flushing can re-enter dispatch.
         #[cfg(any(windows, target_os = "linux"))]
         let _batch = crate::ipc_batch::Dispatching::start();
+        let _drain;
         let mut pending = self.pending.lock().unwrap();
         if from_wakeup {
             pending.scheduled = false;
@@ -102,6 +122,7 @@ impl Queue {
             return;
         }
         pending.draining = true;
+        _drain = Drain(self);
         let mut delivered = 0;
         while pending.closed || delivered < MAX_DRAIN_BATCH {
             let Some(action) = pending.actions.pop_front() else {
@@ -111,17 +132,6 @@ impl Queue {
             drop(pending);
             action();
             pending = self.pending.lock().unwrap();
-        }
-        pending.draining = false;
-        if !pending.actions.is_empty() && !pending.scheduled {
-            pending.scheduled = true;
-            drop(pending);
-            // Wry executes main-thread posts inline. Post the next turn from a worker.
-            let queue = self.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(DRAIN_PAUSE).await;
-                queue.schedule();
-            });
         }
     }
 }
@@ -143,10 +153,7 @@ impl Dispatcher {
         }
     }
 
-    pub(super) fn for_app(app: &AppHandle) -> Self {
-        // Workers post through a borrowed handle; its native owner lives for the event loop's lifetime.
-        static APP: OnceLock<AppHandle> = OnceLock::new();
-        let app = APP.get_or_init(|| app.clone());
+    pub(super) fn for_app(app: &'static AppHandle) -> Self {
         Self::new(Arc::new(move |task| app.run_on_main_thread(task)), |work| {
             tauri::async_runtime::spawn(work);
         })
@@ -179,6 +186,19 @@ impl Dispatcher {
         (self.spawn)(Box::pin(prepare(incoming, self.queue.clone(), bind)));
         true
     }
+}
+
+pub(super) fn emit<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
+    event: &'static str,
+    payload: impl serde::Serialize,
+) -> tauri::Result<()> {
+    let json = serde_json::to_string(&payload)?;
+    app.state::<Dispatcher>().queue.push(Box::new(move || {
+        if let Err(error) = app.emit_str(event, json) {
+            log::warn!("Failed to emit {event}: {error}");
+        }
+    }))
 }
 
 struct Completion {
@@ -458,6 +478,25 @@ pub(super) mod tests {
         );
     }
 
+    #[test]
+    fn panicking_action_reschedules_queued_work() {
+        let (wake, tasks) = event_queue();
+        let queue = Arc::new(Queue {
+            wake,
+            pending: Mutex::default(),
+        });
+        let (sent, received) = mpsc::channel();
+        queue.push(Box::new(|| panic!("action failed"))).unwrap();
+        queue
+            .push(Box::new(move || sent.send(()).unwrap()))
+            .unwrap();
+
+        let drain = tasks.try_recv().unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(drain)).is_err());
+        tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+        received.try_recv().unwrap();
+    }
+
     #[tokio::test]
     async fn reliable_actions_remain_ordered_across_drain_turns() {
         let (wake, tasks) = event_queue();
@@ -482,6 +521,124 @@ pub(super) mod tests {
         }
     }
 
+    fn invoke(
+        view: &tauri::Webview<tauri::test::MockRuntime>,
+        cmd: &str,
+        body: tauri::ipc::InvokeBody,
+        respond: impl FnOnce(InvokeResponse) + Send + Sync + 'static,
+    ) {
+        let owner = thread::current().id();
+        view.clone().on_message(
+            InvokeRequest {
+                cmd: cmd.into(),
+                body,
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: if cfg!(windows) {
+                    "http://tauri.localhost"
+                } else {
+                    "tauri://localhost"
+                }
+                .parse()
+                .unwrap(),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+            Box::new(move |_, _, response, _, _| {
+                assert_eq!(thread::current().id(), owner);
+                respond(response);
+            }),
+        );
+    }
+
+    #[test]
+    fn application_commands_reply_and_emit_process_events_on_the_event_thread() {
+        use tauri::Listener;
+        static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
+            std::sync::OnceLock::new();
+        let (wake, tasks) = event_queue();
+        let dispatcher = Dispatcher::new(wake, |work| {
+            tauri::async_runtime::spawn(work);
+        });
+        let app = mock_builder()
+            .plugin(tauri_plugin_shellx::init(true))
+            .manage(crate::processes::ProcessRegistry::default())
+            .manage(dispatcher)
+            .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        APP.set(app.handle().clone()).unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let dispatch = |cmd, body| {
+            let (tx, rx) = mpsc::channel();
+            invoke(window.as_ref(), cmd, body, move |reply| {
+                tx.send(reply).unwrap()
+            });
+            loop {
+                match rx.try_recv() {
+                    Ok(InvokeResponse::Ok(body)) => return body,
+                    Ok(InvokeResponse::Err(error)) => panic!("{cmd}: {error:?}"),
+                    Err(mpsc::TryRecvError::Disconnected) => panic!("missing reply for {cmd}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        tasks.recv_timeout(Duration::from_secs(5)).unwrap()()
+                    }
+                }
+            }
+        };
+        let body = dispatch("hash_request_md5", b"abc".to_vec().into());
+        assert_eq!(
+            body.deserialize::<String>().unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        // Run this test executable with no matching tests for a portable child with known output.
+        let spec = serde_json::json!({"spec": {
+            "program": {"type": "path", "value": std::env::current_exe().unwrap()},
+            "args": ["--exact", "nonexistent-test"], "token": "child", "kind": "test"
+        }});
+        let body = dispatch("run_process", spec.clone().into());
+        let collected: serde_json::Value = body.deserialize().unwrap();
+        assert_eq!(collected["code"], 0);
+        assert!(collected["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("running 0 tests"));
+
+        let owner = thread::current().id();
+        let (send, events) = mpsc::channel();
+        for name in ["process-output", "process-exited"] {
+            let send = send.clone();
+            app.listen(name, move |event| {
+                assert_eq!(thread::current().id(), owner);
+                send.send((
+                    name,
+                    serde_json::from_str::<serde_json::Value>(event.payload()).unwrap(),
+                ))
+                .unwrap();
+            });
+        }
+        let spawned = dispatch("spawn_process", spec.into());
+        let mut lines = Vec::new();
+        loop {
+            let Ok((name, event)) = events.try_recv() else {
+                tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+                continue;
+            };
+            assert_eq!(event["token"], "child");
+            if name == "process-exited" {
+                assert_eq!(event["code"], 0);
+                break;
+            }
+            lines.extend_from_slice(event["lines"].as_array().unwrap());
+        }
+        assert!(lines.iter().any(|line| line == "running 0 tests"));
+        assert_eq!(
+            spawned.deserialize::<serde_json::Value>().unwrap()["token"],
+            "child"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn dispatch_binds_in_order_and_replies_and_releases_channels_on_event_thread() {
         let (post, tasks) = event_queue();
@@ -502,6 +659,8 @@ pub(super) mod tests {
         let (events, progress) = mpsc::channel();
         let order = Arc::new(Mutex::new(Vec::new()));
         let send_order = order.clone();
+        static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
+            std::sync::OnceLock::new();
         let app = mock_builder()
             .channel_interceptor(move |_, callback, _, body| {
                 assert_eq!(thread::current().id(), owner);
@@ -521,40 +680,25 @@ pub(super) mod tests {
             )))
             .manage(crate::downloads::CancelFlags::default())
             .manage(dispatcher.clone())
-            .invoke_handler(crate::bind_at_dispatch(|_| false))
+            .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
             .build(mock_context(noop_assets()))
             .unwrap();
+        APP.set(app.handle().clone()).unwrap();
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let dispatch_to = |view: &tauri::Webview<tauri::test::MockRuntime>, cmd: &str, body| {
+        let dispatch_to = |view: &tauri::Webview<tauri::test::MockRuntime>,
+                           cmd: &str,
+                           body: serde_json::Value| {
             let (tx, rx) = mpsc::channel();
             let order = order.clone();
             let batch = cmd == "concurrently_download";
-            view.clone().on_message(
-                InvokeRequest {
-                    cmd: cmd.into(),
-                    body: tauri::ipc::InvokeBody::Json(body),
-                    callback: CallbackFn(0),
-                    error: CallbackFn(1),
-                    url: if cfg!(windows) {
-                        "http://tauri.localhost"
-                    } else {
-                        "tauri://localhost"
-                    }
-                    .parse()
-                    .unwrap(),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.into(),
-                },
-                Box::new(move |_, _, response, _, _| {
-                    assert_eq!(thread::current().id(), owner);
-                    if batch {
-                        order.lock().unwrap().push("report");
-                    }
-                    tx.send(response).unwrap();
-                }),
-            );
+            invoke(view, cmd, body.into(), move |response| {
+                if batch {
+                    order.lock().unwrap().push("report");
+                }
+                tx.send(response).unwrap();
+            });
             (workers.recv_timeout(Duration::from_secs(5)).unwrap(), rx)
         };
         let dispatch = |cmd: &str, body| dispatch_to(window.as_ref(), cmd, body);
