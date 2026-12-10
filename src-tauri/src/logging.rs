@@ -87,10 +87,9 @@ impl ActiveLog {
             ) -> i32;
         }
 
-        const FILE_READ_ATTRIBUTES: u32 = 0x80;
         const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x7;
         let file = File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(0)
             .share_mode(FILE_SHARE_READ_WRITE_DELETE)
             .open(path)?;
         let mut info = ByHandleFileInformation::default();

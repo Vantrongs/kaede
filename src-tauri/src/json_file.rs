@@ -9,6 +9,7 @@ use std::{
 #[cfg(windows)]
 fn private_stage(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
     use std::{ffi::c_void, os::windows::io::FromRawHandle};
+    const FILE_SHARE_DELETE: u32 = 0x4;
     #[repr(C)]
     struct Attributes {
         length: u32,
@@ -59,7 +60,7 @@ fn private_stage(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
             let handle = CreateFileW(
                 wide.as_ptr(),
                 0x40000000,
-                0,
+                FILE_SHARE_DELETE,
                 &attrs,
                 1,
                 0x80,
@@ -80,6 +81,8 @@ fn publish(path: &Path, bytes: &[u8], private: bool, replace: bool) -> io::Resul
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent"))?;
+    #[cfg(unix)]
+    let parent_dir = fs::File::open(parent)?;
     #[cfg(windows)]
     let mut stage = if private {
         private_stage(parent)?
@@ -95,7 +98,7 @@ fn publish(path: &Path, bytes: &[u8], private: bool, replace: bool) -> io::Resul
     stage.as_file().sync_all()?;
     persist_temp_path(stage.into_temp_path(), path, replace).map_err(|e| e.error)?;
     #[cfg(unix)]
-    fs::File::open(parent)?.sync_all()?;
+    parent_dir.sync_all()?;
     Ok(())
 }
 
@@ -359,6 +362,16 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn dropping_private_stage_removes_the_unpublished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = private_stage(dir.path()).unwrap();
+        let path = stage.path().to_owned();
+        drop(stage);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn private_windows_publications_have_only_the_owner_rights_ace() {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("..").join(dir.path().file_name().unwrap());
@@ -379,6 +392,32 @@ mod tests {
             assert!(result.success());
         }
     }
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_parent_preserves_existing_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        fs::write(&path, b"old").unwrap();
+        let permissions = dir.path().metadata().unwrap().permissions();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let readable = fs::File::open(dir.path());
+        let result = publish(&path, b"new", true, true);
+        fs::set_permissions(dir.path(), permissions).unwrap();
+
+        match readable {
+            Ok(_) => {
+                result.unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"new");
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(fs::read(path).unwrap(), b"old");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn publication_keeps_link_and_private_target() {

@@ -62,17 +62,16 @@ export function declareActionRegistry(): void {
           .error("Failed to update stored accounts as received 'accounts' is undefined");
       }
 
-      const next = accounts.value.map(current => (
-        current.profile.uuid === account.profile.uuid
-          ? result.account
-          : current
-      ));
-
-      if (!await Configs.writeAccounts({ "accounts": next })) {
-        return handlers.error("Failed to save the refreshed account");
+      try {
+        accounts.value = await Configs.updateAccounts(stored => stored.map(current => (
+          current.profile.uuid === account.profile.uuid
+            ? result.account
+            : current
+        )));
+      } catch (error: unknown) {
+        return handlers.error("Failed to save the refreshed account", error);
       }
 
-      accounts.value = next;
       handlers.success();
     },
   );
@@ -102,15 +101,14 @@ export function declareActionRegistry(): void {
         return handlers.reset();
       }
 
-      const next = accounts.value.filter(({ profile }) => (
-        profile.uuid !== account.profile.uuid
-      ));
-
-      if (!await Configs.writeAccounts({ "accounts": next })) {
-        return handlers.error("Failed to save the account removal");
+      try {
+        accounts.value = await Configs.updateAccounts(stored => stored.filter(({ profile }) => (
+          profile.uuid !== account.profile.uuid
+        )));
+      } catch (error: unknown) {
+        return handlers.error("Failed to save the account removal", error);
       }
 
-      accounts.value = next;
       handlers.success();
     },
   );
