@@ -870,7 +870,7 @@ impl TransferStop {
         }
     }
 
-    fn publication_permit(&self) -> Result<RwLockReadGuard<'_, bool>, DownloadError> {
+    pub(crate) fn publication_permit(&self) -> Result<RwLockReadGuard<'_, bool>, DownloadError> {
         let gate = self.user.publication_permit()?;
         if self.abandoned.has_changed().is_err()
             || self
@@ -1050,7 +1050,7 @@ pub(crate) async fn stream_temp(
             path.to_string_lossy().into_owned(),
             FileProgress {
                 downloaded: downloaded.clone(),
-                total: response.content_length().unwrap_or(0),
+                total: response.content_length().or(size).unwrap_or(0),
                 last_downloaded: 0,
             },
         );
@@ -1123,10 +1123,17 @@ pub(crate) async fn stream_temp(
         match verified {
             Ok(()) => return Ok(partial),
             Err(error) => {
-                tokio::task::spawn_blocking(move || partial.close())
+                let cleanup = tokio::task::spawn_blocking(move || partial.close())
                     .await
-                    .map_err(DownloadError::other)?
-                    .map_err(DownloadError::other)?;
+                    .map_err(std::io::Error::other)
+                    .and_then(|result| result);
+                if let Err(cleanup) = cleanup {
+                    log::warn!(
+                        "Failed to remove partial download for {}: {cleanup}",
+                        path.display()
+                    );
+                    return Err(error);
+                }
                 if !(flushed && retry_body && retry.available()) {
                     return Err(error);
                 }
@@ -1582,6 +1589,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunked_progress_and_temp_retirement_preserve_the_transfer_result() {
+        use tokio::io::AsyncWriteExt;
+        for abort in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("asset");
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (flag, signal) = CancelSignal::channel();
+            let progress = Progress::default();
+            let transfer = supervise(&signal, None, {
+                let progress = progress.clone();
+                let path = path.clone();
+                move |mut stop| async move {
+                    stream_temp(
+                        &Transport::new().unwrap(),
+                        &url,
+                        &path,
+                        Some(2),
+                        &[],
+                        &progress,
+                        &mut stop,
+                    )
+                    .await
+                }
+            });
+            let server = async {
+                let (mut socket, _) = accept_request(&listener).await;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n")
+                    .await
+                    .unwrap();
+                let total = loop {
+                    if let Some(item) = progress.lock().unwrap().get(path.to_str().unwrap()) {
+                        break item.total;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let partial = root
+                    .path()
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                std::fs::rename(partial, root.path().join("held")).unwrap();
+                if abort {
+                    flag.send_replace(true);
+                } else {
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                }
+                total
+            };
+            let (result, total) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(transfer, server)
+            })
+            .await
+            .unwrap();
+            let error = result.unwrap().unwrap_err();
+            if abort {
+                assert!(matches!(error, DownloadError::Cancelled), "{error:?}");
+            } else {
+                assert!(matches!(error, DownloadError::Integrity(_)), "{error:?}");
+            }
+            assert_eq!(total, 2);
+        }
+    }
+
+    #[tokio::test]
     async fn marker_removal_failure_preserves_the_transfer_result() {
         #[cfg(windows)]
         fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
@@ -1626,7 +1704,7 @@ mod tests {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let client = Transport::new().unwrap();
             let entry = DownloadEntry {
                 url: format!("http://{}/", listener.local_addr().unwrap()),
                 path: path.display().to_string(),

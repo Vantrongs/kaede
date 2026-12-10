@@ -1,17 +1,9 @@
+import { abortReason, throwIfAborted } from "@/lib/network/abort.ts";
 import { fetchDocument as fetch } from "@/lib/network/fetch-document.ts";
 
 import type { Entry } from "./storage.ts";
 
 export class NetworkError extends Error {}
-
-export function abortReason(signal: AbortSignal): unknown {
-  // Older WebViews expose the aborted flag without a reason.
-  return "reason" in signal ? signal.reason : new DOMException("Request aborted", "AbortError");
-}
-
-export function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw abortReason(signal);
-}
 
 type Reply = {
   "requestTime" : number;

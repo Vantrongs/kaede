@@ -1,9 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { log } from "@/lib/logging/log.ts";
-
+import { throwIfAborted } from "./abort.ts";
 import { createRequestId } from "./create-request-id.ts";
 import { HttpBackend } from "./http-backend.ts";
+import { invokeCancellable } from "./invoke-cancellable.ts";
 
 type Metadata = {
   "status"    : number;
@@ -43,60 +43,50 @@ export async function fetchDocument(url: string, init?: {
   }
   const signal = init?.signal;
 
-  signal?.throwIfAborted();
+  throwIfAborted(signal);
   const cancelId = signal ? createRequestId() : null;
-  const abort = (): void => {
-    void invoke("cancel_downloads", { cancelId }).catch(() => {
-      log.warn(__PRE_BUNDLED_FILENAME__, "HTTP cancellation could not reach the backend");
-    });
+  const body = init?.body;
+  const envelope = {
+    cancelId,
+    "request": {
+      "url"    : scalarString(url), followRedirects,
+      "method" : init?.method ?? "GET",
+      "headers": [...new Headers(init?.headers)],
+      "body"   : typeof body === "string" ? scalarString(body) : undefined,
+    },
   };
+  let payload: typeof envelope | Uint8Array = envelope;
 
-  signal?.addEventListener("abort", abort, { "once": true });
-  try {
-    const body = init?.body;
-    const envelope = {
-      cancelId,
-      "request": {
-        "url"    : scalarString(url), followRedirects,
-        "method" : init?.method ?? "GET",
-        "headers": [...new Headers(init?.headers)],
-        "body"   : typeof body === "string" ? scalarString(body) : undefined,
-      },
-    };
-    let payload: typeof envelope | Uint8Array = envelope;
+  if (body !== undefined && typeof body !== "string") {
+    const bytes = ArrayBuffer.isView(body)
+      ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : new Uint8Array(body);
+    const prefix = (new TextEncoder).encode(JSON.stringify(envelope) + "\n");
 
-    if (body !== undefined && typeof body !== "string") {
-      const bytes = ArrayBuffer.isView(body)
-        ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength) : new Uint8Array(body);
-      const prefix = (new TextEncoder).encode(JSON.stringify(envelope) + "\n");
-
-      payload = new Uint8Array(prefix.length + bytes.length);
-      payload.set(prefix);
-      payload.set(bytes, prefix.length);
-    }
-    const result = await invoke<ArrayBuffer>("fetch_http_document", payload);
-
-    signal?.throwIfAborted();
-    const bytes = new Uint8Array(result);
-    const end = bytes.indexOf(10);
-
-    if (end === -1) throw new Error("Incomplete HTTP document");
-    const meta: Metadata = JSON.parse((new TextDecoder).decode(bytes.subarray(0, end)));
-    let responseBody: BodyInit | null = null;
-
-    if (![204, 205, 304].includes(meta.status) && init?.method !== "HEAD") {
-      responseBody = meta.bodyError === undefined ? bytes.subarray(end + 1) : new ReadableStream({
-        pull(controller): void {
-          controller.error(new Error(meta.bodyError));
-        },
-      }, { "highWaterMark": 0 });
-    }
-    const response = new Response(responseBody, meta);
-
-    Object.defineProperty(response, "url", { "value": meta.finalUrl });
-
-    return response;
-  } finally {
-    signal?.removeEventListener("abort", abort);
+    payload = new Uint8Array(prefix.length + bytes.length);
+    payload.set(prefix);
+    payload.set(bytes, prefix.length);
   }
+  const result = signal && cancelId
+    ? await invokeCancellable<ArrayBuffer>("fetch_http_document", payload, cancelId, signal)
+    : await invoke<ArrayBuffer>("fetch_http_document", payload);
+
+  const bytes = new Uint8Array(result);
+  const end = bytes.indexOf(10);
+
+  if (end === -1) throw new Error("Incomplete HTTP document");
+  const meta: Metadata = JSON.parse((new TextDecoder).decode(bytes.subarray(0, end)));
+  let responseBody: BodyInit | null = null;
+
+  if (![204, 205, 304].includes(meta.status) && init?.method !== "HEAD") {
+    responseBody = meta.bodyError === undefined ? bytes.subarray(end + 1) : new ReadableStream({
+      pull(controller): void {
+        controller.error(new Error(meta.bodyError));
+      },
+    }, { "highWaterMark": 0 });
+  }
+  const response = new Response(responseBody, meta);
+
+  Object.defineProperty(response, "url", { "value": meta.finalUrl });
+
+  return response;
 }

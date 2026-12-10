@@ -49,9 +49,9 @@ const { data, status } = useQuery({
     "do-not-reload",
     Patches.Minecraft,
   ],
-  "queryFn": async (): Promise<PatchIndexType["versions"]> => (
+  "queryFn": async ({ signal }): Promise<PatchIndexType["versions"]> => (
     // For some reason, 'useQuery' makes 'data' deeply reactive...
-    markRaw(await Launcher.Fetching.fetchAllVersions(Patches.Minecraft))
+    markRaw(await Launcher.Fetching.fetchAllVersions(Patches.Minecraft, undefined, { signal }))
   ),
 });
 

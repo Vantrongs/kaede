@@ -50,9 +50,10 @@ const queryKey = computed((): Array<unknown> => [
 
 const { data, status, error, isFetching } = useQuery({
   "queryKey": queryKey,
-  "queryFn" : async (): Promise<ModrinthSearchResponseType> => (
+  "queryFn" : async ({ signal }): Promise<ModrinthSearchResponseType> => (
     // For some reason, 'useQuery' makes 'data' deeply reactive...
     markRaw(await Modrinth.search({
+      signal,
       "query"       : search.value,
       "gameVersions": gameVersions.value,
       "loaders"     : loaders.value,

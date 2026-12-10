@@ -18,6 +18,7 @@ export type ModrinthSearchResponseType = {
   "total_hits": number;
 };
 export type ModrinthSearchArgumentsType = {
+  "signal"      ?: AbortSignal;
   "query"       ?: string;
   "gameVersions"?: Array<string>;
   "loaders"     ?: Array<string>;

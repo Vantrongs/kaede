@@ -270,6 +270,9 @@ async fn document(
     if !read && method != Method::POST {
         return Err("Unsupported HTTP method".into());
     }
+    if read && doc.body.is_some() {
+        return Err(format!("{method} requests cannot have a body"));
+    }
     let mut builder = transport.client.request(method, &doc.url);
     for (key, value) in doc.headers {
         let bytes: Vec<u8> = value
@@ -419,6 +422,24 @@ mod tests {
             headers: vec![],
             body: None,
             follow_redirects: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_methods_reject_even_empty_bodies_before_building_the_request() {
+        let transport = Transport::new().unwrap();
+        for method in ["GET", "HEAD"] {
+            for body in [Body::Text(String::new()), Body::Binary(vec![])] {
+                let mut request = doc("invalid url".into(), method);
+                request.body = Some(body);
+                assert_eq!(
+                    document(transport.clone(), request, MAX_DOCUMENT_BYTES)
+                        .await
+                        .err()
+                        .unwrap(),
+                    format!("{method} requests cannot have a body"),
+                );
+            }
         }
     }
 

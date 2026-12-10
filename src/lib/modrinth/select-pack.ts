@@ -1,8 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
 import { onScopeDispose, type Ref, ref } from "vue";
 
 import { createRequestId } from "@/lib/network/create-request-id.ts";
 import { HttpBackend } from "@/lib/network/http-backend.ts";
+import { invokeCancellable } from "@/lib/network/invoke-cancellable.ts";
 import type { MrpackSummaryType } from "@/types/modrinth/mrpack.type.ts";
 
 import type { fetchVersion } from "./fetch-version.ts";
@@ -38,22 +38,12 @@ export function usePackSelection(apply: (pack: Pack) => void): {
   "stop"   : () => void;
 } {
   const pending = ref<string>();
-  let preview: AbortController | undefined;
+  let controller: AbortController | undefined;
   const failure = ref("");
   const stop = (): void => {
-    const cancelId = pending.value;
-
-    if (!cancelId) return;
     pending.value = undefined;
-    if (preview) {
-      preview.abort();
-      preview = undefined;
-
-      return;
-    }
-    void invoke("cancel_downloads", { cancelId }).catch(error => {
-      failure.value = String(error);
-    });
+    controller?.abort();
+    controller = undefined;
   };
   const select = async (files: Files): Promise<void> => {
     let cancelId: string | undefined;
@@ -64,13 +54,18 @@ export function usePackSelection(apply: (pack: Pack) => void): {
       cancelId = createRequestId();
       pending.value = cancelId;
       const file = selectFile(files);
+
+      controller = new AbortController;
+      const { signal } = controller;
       let result: Pack;
 
       if (HttpBackend.current === "tauri") {
-        result = await invoke<Pack>("download_mrpack", { cancelId, file });
+        result = await invokeCancellable<Pack>(
+          "download_mrpack", { cancelId, file }, cancelId, signal, error => {
+            failure.value = String(error);
+          },
+        );
       } else {
-        preview = new AbortController;
-        const { signal } = preview;
         const { downloadPreviewPack } = await import("./preview-pack.ts");
 
         result = await downloadPreviewPack(file, signal);
@@ -84,7 +79,7 @@ export function usePackSelection(apply: (pack: Pack) => void): {
     } finally {
       if (pending.value === cancelId) {
         pending.value = undefined;
-        preview = undefined;
+        controller = undefined;
       }
     }
   };

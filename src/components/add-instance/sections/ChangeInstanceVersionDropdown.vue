@@ -74,11 +74,12 @@ const noMatches = {
 
 const { data, status } = useQuery({
   "queryKey": queryKey,
-  "queryFn" : async (): Promise<PatchIndexType["versions"]> => (
+  "queryFn" : async ({ signal }): Promise<PatchIndexType["versions"]> => (
     // For some reason, 'useQuery' makes 'data' deeply reactive...
     markRaw(await Launcher.Fetching.fetchAllVersions(
       currentPatch,
       currentInstance.value?.patchVersions?.["net.minecraft"],
+      { signal },
     ))
   ),
 });

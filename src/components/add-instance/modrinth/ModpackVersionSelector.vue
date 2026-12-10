@@ -45,7 +45,7 @@ const { data, status, error } = useQuery({
     "version",
   ],
   // For some reason, 'useQuery' makes 'data' deeply reactive...
-  "queryFn": async () => markRaw(await Modrinth.fetchVersion(projectId)),
+  "queryFn": async ({ signal }) => markRaw(await Modrinth.fetchVersion(projectId, { signal })),
 });
 
 const { pending, failure, select, stop } = usePackSelection(({ manifest, path }) => {

@@ -1,8 +1,9 @@
 import { exists, remove } from "@tauri-apps/plugin-fs";
 
 import { join } from "@/lib/file-manager/path.ts";
+import { abortReason, throwIfAborted } from "@/lib/network/abort.ts";
 
-import { abortReason, freshness, NetworkError, requestDocument, throwIfAborted } from "./http.ts";
+import { freshness, NetworkError, requestDocument } from "./http.ts";
 import {
   CacheIndex,
   type Digest,

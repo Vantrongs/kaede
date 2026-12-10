@@ -20,14 +20,19 @@ import { ModrinthAPI } from "@/constants/modrinth.ts";
 import { cachedMetadata } from "@/lib/cache";
 import { getBaseDirectory } from "@/lib/file-manager/path.ts";
 
+import { projectCachePath } from "./project-cache-path.ts";
+
 function hasBody(value: unknown): value is { "body": string } {
   return !!value && typeof value === "object" && "body" in value && typeof value.body === "string";
 }
 
-export async function getProjectBody(projectId: string): Promise<string> {
+export async function getProjectBody(
+  projectId: string, { signal }: { "signal"?: AbortSignal } = {},
+): Promise<string> {
   const { "data": parsed } = await cachedMetadata({
+    signal,
     "baseDirectory": getBaseDirectory(),
-    "relativePath" : `modrinth/${projectId}/project.json`,
+    "relativePath" : projectCachePath(projectId, "project"),
     "url"          : `${ModrinthAPI.Endpoints.Project}/${projectId}`,
     "validate"     : hasBody,
   });

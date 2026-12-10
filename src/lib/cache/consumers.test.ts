@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/vue-query";
 import { expect, spyOn, test } from "bun:test";
 
 import { CustomPatches, Patches } from "@/constants/meta.ts";
@@ -6,6 +7,7 @@ import * as paths from "@/lib/file-manager/path.ts";
 import { fetchAllVersions } from "@/lib/launcher/scopes/fetching/fetch-all-versions.ts";
 import { fetchVersion } from "@/lib/modrinth/fetch-version.ts";
 import { getProjectBody } from "@/lib/modrinth/get-project-body.ts";
+import { search } from "@/lib/modrinth/search.ts";
 
 import { cache } from "./cache-fixture.ts";
 import { cachedMetadata } from "./index.ts";
@@ -75,7 +77,7 @@ test("each picker rejects malformed rows and accepts the next valid document", a
   type Case = [() => Rows, string, Array<unknown>, unknown];
   const cases: Array<Case> = [
     [(): Rows => fetchVersion("bad"),
-      "modrinth/bad/versions.json",
+      "modrinth/projects/626164/versions.json",
       [[{ "name": "version" }], [{ ...modrinth, "files": [{ ...modrinthFile, "url": "" }] }]],
       [{ ...modrinth, "files": [modrinthFile] }]],
     [(): Rows => fetchAllVersions(Patches.Minecraft),
@@ -109,4 +111,61 @@ test("each picker rejects malformed rows and accepts the next valid document", a
       expect(base).toHaveBeenCalled();
     }
   }
+});
+
+test("case-sensitive Modrinth projects retain separate bodies and versions on disk", async () => {
+  using c = cache();
+  using base = spyOn(paths, "getBaseDirectory").mockReturnValue(c.request.baseDirectory);
+
+  for (const id of ["AaBb", "aabb"]) {
+    c.fetch.mockResolvedValueOnce(Response.json({ "body": id }));
+    c.fetch.mockResolvedValueOnce(Response.json([{ ...modrinth, "name": id }]));
+    expect(await getProjectBody(id)).toBe(id);
+    const [version] = await fetchVersion(id);
+
+    expect(version.name).toBe(id);
+  }
+  for (const id of ["AaBb", "aabb"]) {
+    expect(await getProjectBody(id)).toBe(id);
+    const [version] = await fetchVersion(id);
+
+    expect(version.name).toBe(id);
+  }
+  expect(c.fetch).toHaveBeenCalledTimes(4);
+  expect(Object.keys(c.index().entries)).toHaveLength(4);
+  expect(base).toHaveBeenCalled();
+});
+
+test("cancelling picker queries aborts each pending transport", async () => {
+  using c = cache();
+  using base = spyOn(paths, "getBaseDirectory").mockReturnValue(c.request.baseDirectory);
+  const loads: Array<(signal: AbortSignal) => Promise<unknown>> = [
+    (signal): Promise<unknown> => getProjectBody("AaBb", { signal }),
+    (signal): Promise<unknown> => fetchVersion("AaBb", { signal }),
+    (signal): Promise<unknown> => search({ signal }),
+    (signal): Promise<unknown> => fetchAllVersions(Patches.Minecraft, undefined, { signal }),
+    (signal): Promise<unknown> => fetchAllVersions(CustomPatches.OptiFine, "1", { signal }),
+  ];
+  const client = new QueryClient;
+
+  for (const [index, load] of loads.entries()) {
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const pending = Promise.withResolvers<Response>();
+
+    c.fetch.mockImplementationOnce((_url, init) => {
+      started.resolve(init?.signal);
+
+      return pending.promise;
+    });
+    const queryKey = ["picker", index];
+    const query = client.fetchQuery<unknown>({ queryKey, "queryFn": ({ signal }) => load(signal) });
+    const transport = await started.promise;
+
+    await client.cancelQueries({ queryKey });
+    pending.reject(new Error("transport cancelled"));
+    await expect(query).rejects.toThrow();
+    expect(transport?.aborted).toBe(true);
+  }
+  client.clear();
+  expect(base).toHaveBeenCalled();
 });

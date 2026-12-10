@@ -174,6 +174,29 @@ pub(crate) fn download_mrpack<R: tauri::Runtime>(
     })
 }
 
+fn cached_pack(path: &Path, pack: &PackRequest) -> Result<Option<MrpackSummary>, String> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_file()
+        || crate::mod_store::is_reparse_point(&metadata)
+        || metadata.len() != pack.size
+    {
+        return Ok(None);
+    }
+    let (sha512, sha1) = crate::hashing::modpack_hashes(path).map_err(|e| e.to_string())?;
+    if !sha512.eq_ignore_ascii_case(&pack.hashes.sha512)
+        || !sha1.eq_ignore_ascii_case(&pack.hashes.sha1)
+    {
+        return Ok(None);
+    }
+    // With both hashes verified, downloading these same bytes cannot repair an invalid archive.
+    let manifest = peek(path)?.ok_or("Missing modrinth.index.json")?;
+    Ok(Some(manifest))
+}
+
 async fn stage_pack(
     transport: crate::http::Transport,
     cache: PathBuf,
@@ -182,14 +205,29 @@ async fn stage_pack(
 ) -> Result<SelectedPack, String> {
     HashAlgorithm::Sha512.validate(&pack.hashes.sha512)?;
     HashAlgorithm::Sha1.validate(&pack.hashes.sha1)?;
-    let path = cache.join(format!(
-        "{}.mrpack",
-        pack.hashes.sha512.to_ascii_lowercase()
-    ));
-    tokio::task::spawn_blocking(move || crate::mod_store::plain_directory(&cache))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+    let check = stop.clone();
+    let (path, pack, manifest) = tokio::task::spawn_blocking(move || {
+        {
+            let _permit = check
+                .publication_permit()
+                .map_err(DownloadError::install_message)?;
+            crate::mod_store::plain_directory(&cache).map_err(|e| e.to_string())?;
+        }
+        let path = cache.join(format!(
+            "{}.mrpack",
+            pack.hashes.sha512.to_ascii_lowercase()
+        ));
+        let manifest = cached_pack(&path, &pack)?;
+        let _permit = check
+            .publication_permit()
+            .map_err(DownloadError::install_message)?;
+        Ok::<_, String>((path, pack, manifest))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if let Some(manifest) = manifest {
+        return Ok(SelectedPack { manifest, path });
+    }
     let partial = crate::downloads::stream_temp(
         &transport,
         &pack.url,
@@ -783,11 +821,15 @@ mod tests {
     async fn selector_restarts_partial_bodies_and_validates_before_publish() {
         use crate::hashing::hash_bytes;
         use std::io::{Read, Seek};
-        let mut zip = archive(&[(MANIFEST_ENTRY, "{}")]).into_inner();
+        let mut zip = archive(&[(MANIFEST_ENTRY, r#"{"name":"Example"}"#)]).into_inner();
         zip.rewind().unwrap();
         let mut bytes = Vec::new();
         zip.read_to_end(&mut bytes).unwrap();
         for fault in [
+            "cached",
+            "wrong_cached_hash",
+            #[cfg(unix)]
+            "symlink",
             "truncated",
             "sha1",
             "sha512",
@@ -810,7 +852,18 @@ mod tests {
                 sha512: hash_bytes::<sha2::Sha512>(if fault == "sha512" { b"" } else { body }),
             };
             let target = root.path().join(format!("{}.mrpack", hashes.sha512));
-            std::fs::write(&target, b"existing").unwrap();
+            match fault {
+                "cached" | "sha1" => std::fs::write(&target, body),
+                #[cfg(unix)]
+                "symlink" => {
+                    let source = root.path().join("source");
+                    std::fs::write(&source, body).unwrap();
+                    std::os::unix::fs::symlink(source, &target)
+                }
+                "wrong_cached_hash" => std::fs::write(&target, vec![0; body.len()]),
+                _ => std::fs::write(&target, b"existing"),
+            }
+            .unwrap();
             let pack = PackRequest {
                 url: format!("http://{}", listener.local_addr().unwrap()),
                 size: body.len() as u64 + u64::from(fault == "size"),
@@ -822,6 +875,9 @@ mod tests {
                 stage_pack(crate::http::Transport::new().unwrap(), cache, pack, stop)
             });
             let server = async {
+                if fault == "cached" {
+                    return;
+                }
                 let (mut socket, _) = accept_request(&listener).await;
                 if fault == "cancel" {
                     tx.send_replace(true);
@@ -854,14 +910,30 @@ mod tests {
             .await
             .unwrap();
             let result = result.unwrap();
-            if fault == "truncated" {
-                assert_eq!(result.unwrap().path, target);
+            if matches!(
+                fault,
+                "cached" | "wrong_cached_hash" | "truncated" | "symlink"
+            ) {
+                if fault == "cached" {
+                    assert_eq!(
+                        listener.into_std().unwrap().accept().unwrap_err().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                }
+                let selected = result.unwrap();
+                assert_eq!(selected.path, target);
+                assert_eq!(selected.manifest.name, "Example");
+                assert!(target.symlink_metadata().unwrap().is_file());
                 assert_eq!(std::fs::read(target).unwrap(), body);
             } else {
                 assert!(result.is_err(), "{fault}");
-                assert_eq!(std::fs::read(target).unwrap(), b"existing");
+                let previous = if fault == "sha1" { body } else { b"existing" };
+                assert_eq!(std::fs::read(target).unwrap(), previous);
             }
-            assert_eq!(root.path().read_dir().unwrap().count(), 1);
+            assert_eq!(
+                root.path().read_dir().unwrap().count(),
+                1 + usize::from(fault == "symlink")
+            );
         }
     }
     #[tokio::test]

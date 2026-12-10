@@ -10,20 +10,34 @@ test("documents preserve binary bytes, metadata and cancellation", async () => {
   Object.defineProperty(globalThis, "window", { "configurable": true, "value": { crypto } });
   try {
     const job = Promise.withResolvers<ArrayBuffer>();
-    const ipc = mock((command: string) => (command === "fetch_http_document" ? job.promise : true));
+    const retried = Promise.withResolvers<void>();
+    let cancellations = 0;
+    const ipc = mock((command: string) => {
+      if (command === "fetch_http_document") return job.promise;
+      if (++cancellations === 1) return false;
+      retried.resolve();
+
+      return true;
+    });
 
     mockIPC(ipc);
     const abort = new AbortController;
+
+    Object.defineProperty(abort.signal, "throwIfAborted", { "value": undefined });
     const fetch = fetchDocument("https://example.org", { "signal": abort.signal });
 
     abort.abort();
+    await retried.promise;
+    expect(cancellations).toBe(2);
     const meta = {
       "status": 200, "headers": [["Content-Type", "image/png"]], "finalUrl": "https://cdn.test/",
     };
     const prefix = (new TextEncoder).encode(JSON.stringify(meta) + "\n");
 
     job.resolve(new Uint8Array([...prefix, 0, 10, 255]).buffer);
-    await expect(fetch).rejects.toThrow();
+    await expect(fetch).rejects.toBe(abort.signal.reason);
+    await expect(fetchDocument("https://example.org", { "signal": abort.signal }))
+      .rejects.toBe(abort.signal.reason);
 
     expect(ipc).toHaveBeenLastCalledWith("cancel_downloads", {
       "cancelId": expect.any(String),

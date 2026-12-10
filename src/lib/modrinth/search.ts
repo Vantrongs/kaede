@@ -42,6 +42,7 @@ function buildFacets({
 }
 
 export async function search({
+  signal,
   query = "",
   gameVersions = [],
   loaders = [],
@@ -59,7 +60,8 @@ export async function search({
     parameters.set("query", query);
   }
 
-  const response: Response = await fetch(`${ModrinthAPI.Endpoints.Search}?${parameters}`);
+  const url = `${ModrinthAPI.Endpoints.Search}?${parameters}`;
+  const response = await fetch(url, { signal });
 
   if (!response.ok) {
     throw new Error(`Modrinth answered with the status ${response.status}`);

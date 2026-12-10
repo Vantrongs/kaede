@@ -70,12 +70,12 @@ const { data, status, error } = useQuery({
   "queryKey": [
     "modrinth",
     ModrinthAPI.ProjectType,
-    projectId,
+    (): string => projectId,
     "body",
   ],
-  "queryFn": async (): Promise<string> => {
+  "queryFn": async ({ signal }): Promise<string> => {
     const [body, { marked, purify }] = await Promise.all([
-      Modrinth.getProjectBody(projectId),
+      Modrinth.getProjectBody(projectId, { signal }),
       getUtilities(),
     ]);
 

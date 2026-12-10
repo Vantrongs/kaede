@@ -1,6 +1,7 @@
 import { exists, mkdir, remove, rename, writeFile } from "@tauri-apps/plugin-fs";
 
 import { getBaseDirectory, join } from "@/lib/file-manager/path.ts";
+import { throwIfAborted } from "@/lib/network/abort.ts";
 import { createRequestId } from "@/lib/network/create-request-id.ts";
 import { fetchDocument } from "@/lib/network/fetch-document.ts";
 import type { MrpackSummaryType } from "@/types/modrinth/mrpack.type.ts";
@@ -19,7 +20,7 @@ Promise<{ "manifest": MrpackSummaryType; "path": string }> {
   const hashes = [["SHA-512", file.hashes.sha512], ["SHA-1", file.hashes.sha1]];
 
   for (const [algorithm, expected] of hashes) {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     const hash = new Uint8Array(await crypto.subtle.digest(algorithm, bytes));
     const hex = [...hash].map(byte => byte.toString(16).padStart(2, "0")).join("");
 
@@ -31,12 +32,12 @@ Promise<{ "manifest": MrpackSummaryType; "path": string }> {
 
   await mkdir(cache, { "recursive": true });
   try {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     await writeFile(temporary, new Uint8Array(bytes));
     const manifest = await peekMrpack(temporary);
 
     if (!manifest) throw new Error("Missing modrinth.index.json");
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     await rename(temporary, path);
 
     return { manifest, path };

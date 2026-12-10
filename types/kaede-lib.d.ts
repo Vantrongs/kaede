@@ -2012,7 +2012,9 @@ declare function downloadLogging({ necessaries, finalizedPatch, signal, }: {
 	"necessaries": PreLaunchInformationType;
 	"finalizedPatch": FinalizedPatchType;
 }): Promise<boolean>;
-declare function fetchAllVersions(uid: ExtendedPatchUIDType, minecraftPatchVersion?: string): Promise<Array<PatchIndexVersionType>>;
+declare function fetchAllVersions(uid: ExtendedPatchUIDType, minecraftPatchVersion?: string, { signal }?: {
+	"signal"?: AbortSignal;
+}): Promise<Array<PatchIndexVersionType>>;
 declare function fetchMetadata({ url, label, scope, prefix, }: {
 	"url": string;
 	"label": string;

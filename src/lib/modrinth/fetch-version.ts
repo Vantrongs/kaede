@@ -20,6 +20,8 @@ import { ModrinthAPI } from "@/constants/modrinth.ts";
 import { cachedMetadata } from "@/lib/cache";
 import { getBaseDirectory } from "@/lib/file-manager/path.ts";
 
+import { projectCachePath } from "./project-cache-path.ts";
+
 type Version = {
   "id"            : string;
   "featured"      : boolean;
@@ -69,10 +71,13 @@ function validFile(value: unknown): boolean {
     && (/^[\da-f]{128}$/i).test(hashes.sha512);
 }
 
-export async function fetchVersion(projectId: string): Promise<Array<Version>> {
+export async function fetchVersion(
+  projectId: string, { signal }: { "signal"?: AbortSignal } = {},
+): Promise<Array<Version>> {
   const { "data": parsed } = await cachedMetadata({
+    signal,
     "baseDirectory": getBaseDirectory(),
-    "relativePath" : `modrinth/${projectId}/versions.json`,
+    "relativePath" : projectCachePath(projectId, "versions"),
     "url"          : `${ModrinthAPI.Endpoints.Project}/${projectId}/version`,
     "validate"     : validVersions,
   });

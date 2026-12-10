@@ -21,8 +21,15 @@ test("selector sends metadata, cancels superseded work and reports errors", asyn
   try {
     const jobs = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
     let index = 0;
+    let cancellations = 0;
+    const registered = Promise.withResolvers<void>();
     const ipc = mock((command: string) => {
       if (command === "download_mrpack") return jobs[index++].promise;
+      if (command !== "cancel_downloads") throw new Error(command);
+      if (++cancellations === 1) return false;
+      registered.resolve();
+
+      return true;
     });
 
     mockIPC(ipc);
@@ -67,6 +74,8 @@ test("selector sends metadata, cancels superseded work and reports errors", asyn
     expect(ipc).toHaveBeenCalledWith("download_mrpack", {
       "cancelId": secondId, "file": { "url": file.url, "size": file.size, "hashes": file.hashes },
     });
+    await registered.promise;
+    expect(ipc).toHaveBeenLastCalledWith("cancel_downloads", { "cancelId": firstId });
     jobs[0].resolve();
     await first;
     expect(apply).not.toHaveBeenCalled();

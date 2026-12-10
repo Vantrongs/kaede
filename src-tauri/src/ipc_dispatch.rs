@@ -915,6 +915,8 @@ pub(super) mod tests {
         let send_order = order.clone();
         static APP: std::sync::OnceLock<AppHandle<tauri::test::MockRuntime>> =
             std::sync::OnceLock::new();
+        let files = tempfile::tempdir().unwrap();
+        let transport = crate::http::Transport::new().unwrap();
         let app = mock_builder()
             .channel_interceptor(move |_, callback, _, body| {
                 assert_eq!(thread::current().id(), owner);
@@ -932,7 +934,11 @@ pub(super) mod tests {
             .manage(Arc::new(crate::logging::LogTail::new(
                 quiet_file.path().into(),
             )))
-            .manage(crate::http::Transport::new().unwrap())
+            .manage(crate::mod_store::ModStore::new(
+                files.path(),
+                transport.clone(),
+            ))
+            .manage(transport)
             .manage(crate::downloads::CancelFlags::default())
             .manage(dispatcher.clone())
             .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
@@ -961,7 +967,6 @@ pub(super) mod tests {
         let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         server.set_nonblocking(true).unwrap();
         let url = format!("http://{}/asset", server.local_addr().unwrap());
-        let files = tempfile::tempdir().unwrap();
         let path = files.path().join("asset");
         let batch = || {
             dispatch(
@@ -1022,6 +1027,51 @@ pub(super) mod tests {
         let report = value.deserialize::<serde_json::Value>().unwrap();
         assert_eq!(report["cancelled"], true);
         assert_eq!(report["failed"], 0);
+        for (command, args, expected) in [
+            (
+                "fetch_http_document",
+                serde_json::json!({"request":{
+                "url":url, "method":"GET", "headers":[], "followRedirects":true
+            }, "cancelId":"id"}),
+                "Request cancelled",
+            ),
+            (
+                "download_mrpack",
+                serde_json::json!({"file":{
+                "url":url, "size":1, "hashes":{"sha512":"a".repeat(128), "sha1":"a".repeat(40)}
+            }, "cancelId":"id"}),
+                "Installation cancelled",
+            ),
+        ] {
+            let (work, reply) = dispatch(command, args);
+            let cancel = || dispatch("cancel_downloads", serde_json::json!({"cancelId":"id"}));
+            let (notify, response) = cancel();
+            tokio::spawn(notify).await.unwrap();
+            tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+            let InvokeResponse::Ok(value) = response.try_recv().unwrap() else {
+                panic!("cancel failed")
+            };
+            assert!(value.deserialize::<bool>().unwrap());
+            tokio::time::timeout(Duration::from_secs(5), work)
+                .await
+                .unwrap();
+            tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+            let InvokeResponse::Err(error) = reply.try_recv().unwrap() else {
+                panic!("{command} succeeded")
+            };
+            assert_eq!(error.0, expected);
+            let (again, response) = cancel();
+            again.await;
+            tasks.recv_timeout(Duration::from_secs(5)).unwrap()();
+            let InvokeResponse::Ok(value) = response.try_recv().unwrap() else {
+                panic!("cancel failed")
+            };
+            assert!(!value.deserialize::<bool>().unwrap());
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
         for abort in [true, false] {
             let (work, reply) = batch();
             assert_eq!(CHANNELS.with_borrow(HashMap::len), 1);

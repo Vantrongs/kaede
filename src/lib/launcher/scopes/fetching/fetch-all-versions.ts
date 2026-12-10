@@ -38,6 +38,7 @@ function hasOptiFineVersions(value: unknown): value is Array<OptiFine> {
 export async function fetchAllVersions(
   uid: ExtendedPatchUIDType,
   minecraftPatchVersion?: string,
+  { signal }: { "signal"?: AbortSignal } = {},
 ): Promise<Array<PatchIndexVersionType>> {
   if (uid === CustomPatches.OptiFine) {
     // Example: 'https://bmclapi2.bangbang93.com/optifine/1.8.9'
@@ -47,6 +48,7 @@ export async function fetchAllVersions(
       minecraftPatchVersion;
 
     const { data } = await cachedMetadata({
+      signal,
       "baseDirectory": getBaseDirectory(),
       "relativePath" : `bmclapi/optifine/${minecraftPatchVersion}.json`,
       "url"          : versionEndpoint,
@@ -70,7 +72,7 @@ export async function fetchAllVersions(
 
   const url: string = APIEndpoints.Meta.Base + uid;
   const { "data": parsed } = await cachedMetadata({
-    url,
+    url, signal,
     "baseDirectory"      : getBaseDirectory(),
     "relativePath"       : uid + ".json",
     "allowUnindexedPatch": true,
