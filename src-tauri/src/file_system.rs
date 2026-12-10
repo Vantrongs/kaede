@@ -65,21 +65,12 @@ pub(crate) fn persist_temp_path(
 
 #[cfg(windows)]
 pub(crate) fn move_noclobber(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, destination: *const u16, flags: u32) -> i32;
     }
-    let wide = |path: &Path| {
-        verbatim_path(
-            &std::path::absolute(path)?
-                .as_os_str()
-                .encode_wide()
-                .collect::<Vec<_>>(),
-        )
-    };
-    let src = wide(src)?;
-    let dst = wide(dst)?;
+    let src = wide_absolute_path(src)?;
+    let dst = wide_absolute_path(dst)?;
     // Both buffers are NUL-terminated. Zero flags preserves an existing destination.
     if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
         Err(io::Error::last_os_error())
@@ -88,8 +79,19 @@ pub(crate) fn move_noclobber(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn wide_absolute_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    verbatim_path(
+        &std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect::<Vec<_>>(),
+    )
+}
+
 #[cfg(any(windows, test))]
-pub(crate) fn verbatim_path(absolute: &[u16]) -> io::Result<Vec<u16>> {
+fn verbatim_path(absolute: &[u16]) -> io::Result<Vec<u16>> {
     if absolute.contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

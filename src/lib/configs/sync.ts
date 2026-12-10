@@ -33,9 +33,12 @@ export function projectConfig(states: PersistedConfig): PersistedConfig {
     "selected"   : states.selected,
     "locale"     : states.locale,
     "logs"       : {
-      ...states.logs,
-      "show": false,
-      "mode": "kaede-launcher",
+      "show"      : false,
+      "mode"      : "kaede-launcher",
+      "filtering" : states.logs.filtering,
+      "lineHeight": states.logs.lineHeight,
+      "partsShown": states.logs.partsShown,
+      "partsSize" : states.logs.partsSize,
     },
     "java"     : states.java,
     "minecraft": states.minecraft,
@@ -57,11 +60,13 @@ export function createStateSync<T extends object>(
   initial: () => T,
   current: () => T,
   project: (state: T) => object = state => state,
+  blocked?: () => boolean,
 ) {
   let lastWritten: string | null | undefined;
   let queued = Promise.resolve();
 
   async function write(): Promise<void> {
+    if (blocked?.()) return;
     if (lastWritten === undefined) {
       lastWritten = JSON.stringify(project(initial()), null, 2);
     }
@@ -78,6 +83,7 @@ export function createStateSync<T extends object>(
   }
 
   return (): Promise<void> => {
+    if (blocked?.()) return Promise.resolve();
     const result = queued.then(write);
 
     queued = result.catch(() => {
@@ -88,9 +94,18 @@ export function createStateSync<T extends object>(
   };
 }
 
+let configStoreBlocked = false;
+
+export function setConfigStoreBlocked(
+  blocked: boolean, directory = FileManager.getBaseDirectory(),
+): void {
+  if (directory === FileManager.getBaseDirectory()) configStoreBlocked = blocked;
+}
+
 export const sync = createStateSync(
   FileStructure.Files.Config,
   () => GlobalInternals.initialConfig,
   () => globalStates,
   projectConfig,
+  () => configStoreBlocked,
 );

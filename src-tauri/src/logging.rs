@@ -862,6 +862,7 @@ mod tests {
     }
 }
 
+static ARCHIVE_WRITER: Mutex<()> = Mutex::new(());
 const ARCHIVES: usize = 10;
 pub(crate) const LOG_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -933,17 +934,35 @@ fn dated_archive(name: &str) -> bool {
 
 impl LogTail {
     pub(crate) fn seed_active_size(&self) -> io::Result<()> {
-        *self.logged_bytes.lock().unwrap() = self.path.metadata()?.len();
+        *self.logged_bytes.lock().unwrap_or_else(|e| e.into_inner()) = self.path.metadata()?.len();
         Ok(())
     }
 
     pub(crate) fn write_record(self: &Arc<Self>, count: u64, limit: u64, write: impl FnOnce()) {
         // Serialize dispatch and accounting so concurrent formatters observe the file's write order.
-        let mut active = self.logged_bytes.lock().unwrap();
+        let mut active = self.logged_bytes.lock().unwrap_or_else(|e| e.into_inner());
         write();
         let next = active.saturating_add(count);
-        let rotated = *active != 0 && next > limit;
-        *active = if rotated { count } else { next };
+        let crosses_limit = *active != 0 && next > limit;
+        // The plugin flushes before dispatch returns. A shorter file also catches external rotation.
+        let rotated = match self.path.metadata() {
+            Ok(meta) => {
+                let size = meta.len();
+                let rotated = size < *active || (crosses_limit && size == count);
+                *active = size;
+                rotated
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let disappeared = *active != 0;
+                *active = 0;
+                disappeared
+            }
+            Err(_) => {
+                // A temporarily inaccessible path still follows the plugin's byte-count rule.
+                *active = if crosses_limit { count } else { next };
+                crosses_limit
+            }
+        };
         drop(active);
         if rotated && self.retention_enabled.load(Ordering::Relaxed) {
             let tail = self.clone();
@@ -956,8 +975,7 @@ impl LogTail {
     }
 
     pub(crate) fn trim_archives(&self) -> io::Result<()> {
-        static WRITER: Mutex<()> = Mutex::new(());
-        let _writer = WRITER.lock().unwrap();
+        let _writer = ARCHIVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
         self.retention_enabled.store(true, Ordering::Relaxed);
         let mut archives = Vec::new();
         for entry in std::fs::read_dir(self.path.parent().unwrap())? {
@@ -998,6 +1016,57 @@ impl LogTail {
 #[cfg(test)]
 mod retention_tests {
     use super::*;
+    #[test]
+    fn logging_recovers_after_a_formatter_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latest.log");
+        File::create(&path).unwrap();
+        let tail = Arc::new(LogTail::new(path.clone()));
+        let panic = std::panic::catch_unwind(|| tail.write_record(1, 10, || panic!("formatter")));
+        assert!(panic.is_err());
+        tail.write_record(2, 10, || std::fs::write(&path, "a\n").unwrap());
+        tail.seed_active_size().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"a\n");
+    }
+
+    #[test]
+    fn archive_trimming_recovers_after_poison() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..=ARCHIVES {
+            File::create(dir.path().join(format!("kaede-{n}.log"))).unwrap();
+        }
+        let panic = std::panic::catch_unwind(|| {
+            let _guard = ARCHIVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("interrupted archive trim");
+        });
+        assert!(panic.is_err());
+        let tail = LogTail::new(dir.path().join("latest.log"));
+        tail.trim_archives().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), ARCHIVES);
+    }
+
+    #[tokio::test]
+    async fn external_rotation_below_the_limit_still_trims_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latest.log");
+        std::fs::write(&path, [0; 8]).unwrap();
+        let tail = Arc::new(LogTail::new(path.clone()));
+        tail.seed_active_size().unwrap();
+        for n in 0..ARCHIVES {
+            File::create(dir.path().join(format!("kaede-{n}.log"))).unwrap();
+        }
+        tail.trim_archives().unwrap();
+        std::fs::rename(&path, dir.path().join("latest_2026-01-01_00-00-00.log")).unwrap();
+        tail.write_record(2, 100, || std::fs::write(&path, "a\n").unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::read_dir(dir.path()).unwrap().count() > ARCHIVES + 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn trim_follows_rotation_after_exact_fit_and_after_an_oversized_record() {
         let dir = tempfile::tempdir().unwrap();

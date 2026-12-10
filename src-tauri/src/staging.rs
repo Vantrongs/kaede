@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 #[derive(Clone)]
@@ -19,11 +19,12 @@ pub(crate) struct Pin {
 impl tauri::Resource for Pin {}
 impl Drop for Pin {
     fn drop(&mut self) {
-        let mut pins = self.staging.pins.lock().unwrap();
+        let mut pins = self.staging.pins();
         let count = pins.get_mut(&self.path).unwrap();
         *count -= 1;
         if *count == 0 {
             pins.remove(&self.path);
+            drop(pins);
             if self.collect_on_drop {
                 let path = self.path.clone();
                 let staging = self.staging.clone();
@@ -43,6 +44,9 @@ impl Staging {
             base: base.to_owned(),
             pins: Arc::default(),
         }
+    }
+    fn pins(&self) -> MutexGuard<'_, HashMap<PathBuf, usize>> {
+        self.pins.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn owns(&self, path: &Path) -> bool {
         path.parent() == Some(self.base.join("cache/mrpack-staging").as_path())
@@ -69,12 +73,7 @@ impl Staging {
             return Ok(None);
         }
         self.directory()?;
-        *self
-            .pins
-            .lock()
-            .unwrap()
-            .entry(path.to_owned())
-            .or_default() += 1;
+        *self.pins().entry(path.to_owned()).or_default() += 1;
         Ok(Some(Pin {
             staging: self.clone(),
             path: path.to_owned(),
@@ -94,7 +93,7 @@ impl Staging {
         };
         let mut paths = Vec::new();
         if let Some(path) = only {
-            if self.owns(&path) && !self.pins.lock().unwrap().contains_key(&path) {
+            if self.owns(&path) && !self.pins().contains_key(&path) {
                 paths.push(path);
             }
         } else {
@@ -128,16 +127,11 @@ impl Staging {
                 Ok(target) => {
                     targets.insert(target);
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+                Err(e) => log::warn!("Cannot resolve protected archive {}: {e}", path.display()),
             }
         }
         for path in paths {
-            if !self.owns(&path) || protected.contains(&path) {
-                continue;
-            }
-            let pins = self.pins.lock().unwrap();
-            if pins.contains_key(&path) {
+            if protected.contains(&path) {
                 continue;
             }
             let remove_unused = || -> io::Result<()> {
@@ -146,7 +140,10 @@ impl Staging {
                     && !crate::mod_store::is_reparse_point(&meta)
                     && !targets.contains(&path.canonicalize()?)
                 {
-                    fs::remove_file(&path)?;
+                    let pins = self.pins();
+                    if !pins.contains_key(&path) {
+                        fs::remove_file(&path)?;
+                    }
                 }
                 Ok(())
             };
@@ -244,7 +241,11 @@ mod tests {
         fs::write(&local, b"local").unwrap();
         fs::write(
             dir.path().join("instances.json"),
-            serde_json::json!({"game":{"modpackPath":paths[2]}}).to_string(),
+            serde_json::json!({
+                "game": {"modpackPath": paths[2]},
+                "stale": {"modpackPath": local.join("no-such-child")},
+            })
+            .to_string(),
         )
         .unwrap();
         let pins = [store.pin(&paths[0]), store.pin(&paths[1])];

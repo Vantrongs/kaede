@@ -3,6 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import Configs from "@/lib/configs";
 import * as reads from "@/lib/configs/scopes/get-accounts.ts";
 import * as file from "@/lib/file-manager/publish-text.ts";
+import { log } from "@/lib/logging/log.ts";
 import type { AccountType } from "@/types/configs/account.type.ts";
 
 import * as refresh from "./ensure-fresh-account.ts";
@@ -52,8 +53,15 @@ test("concurrent refreshes preserve both updates and recover from a failed write
     stored = JSON.parse(data);
   });
 
-  write.mockRejectedValueOnce(new Error("write failed"));
-  await expect(resolveAccountAtIndex(original, 0)).rejects.toThrow("Failed to save");
+  using logged = spyOn(log, "error");
+  const failure = new Error("write failed");
+
+  write.mockRejectedValueOnce(failure);
+  await expect(resolveAccountAtIndex(original, 0)).rejects.toMatchObject({
+    "message": "Failed to save the updated accounts",
+    "cause"  : failure,
+  });
+  expect(logged).toHaveBeenCalledTimes(1);
   await Promise.all([
     resolveAccountAtIndex(original, 0),
     Configs.updateAccounts(current => [...current, profile("added")]),

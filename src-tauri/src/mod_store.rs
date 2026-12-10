@@ -105,6 +105,21 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn existing_entries(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    Ok(if_present(fs::read_dir(path))?
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| if_present(entry).transpose()))
+}
+
 impl ModStore {
     pub fn new(base: &Path) -> Self {
         Self {
@@ -201,15 +216,16 @@ impl ModStore {
         };
         let objects = tree.root.join("sha512");
         for directory in [self.cache.as_path(), tree.root.as_path(), objects.as_path()] {
-            match fs::symlink_metadata(directory) {
-                Ok(meta) if ordinary_directory(&meta) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                _ => return Err(io::Error::other("Invalid object directory")),
+            let Some(meta) = if_present(fs::symlink_metadata(directory))? else {
+                return Ok(());
+            };
+            if !ordinary_directory(&meta) {
+                return Err(io::Error::other("Invalid object directory"));
             }
         }
         let mut files = Vec::new();
         let mut total = 0;
-        for shard in fs::read_dir(&objects)? {
+        for shard in existing_entries(&objects)? {
             if self.installs.load(Ordering::Relaxed) != generation {
                 return Ok(());
             }
@@ -220,11 +236,13 @@ impl ModStore {
             };
             if prefix.len() != 2
                 || !prefix.bytes().all(|c| c.is_ascii_hexdigit())
-                || !ordinary_directory(&fs::symlink_metadata(shard.path())?)
+                || !if_present(fs::symlink_metadata(shard.path()))?
+                    .as_ref()
+                    .is_some_and(ordinary_directory)
             {
                 continue;
             }
-            for entry in fs::read_dir(shard.path())? {
+            for entry in existing_entries(&shard.path())? {
                 let entry = entry?;
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else { continue };
@@ -239,7 +257,9 @@ impl ModStore {
                 {
                     continue;
                 }
-                let meta = fs::symlink_metadata(entry.path())?;
+                let Some(meta) = if_present(fs::symlink_metadata(entry.path()))? else {
+                    continue;
+                };
                 if meta.is_file() && !is_reparse_point(&meta) {
                     total += meta.len();
                     files.push((!partial, meta.modified()?, entry.path(), meta.len()));
@@ -267,11 +287,11 @@ impl ModStore {
             }
             let removed = fs::remove_file(&path);
             drop(active);
-            if let Err(error) = removed {
+            if let Err(error) = if_present(removed) {
                 log::warn!("Cannot evict {}: {error}", path.display());
                 continue;
             }
-            total -= size;
+            total = total.saturating_sub(size);
         }
         Ok(())
     }
@@ -605,6 +625,44 @@ mod tests {
         drop(lease);
         tokio::task::block_in_place(|| store.trim(1)).unwrap();
         assert!(!old.exists() && new.exists() && !partial.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn trim_tolerates_disappearing_files_shards_and_retired_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ModStore::new(dir.path());
+        let root = store.active_tree().await.unwrap().root.clone();
+        let shard = root.join("sha512/aa");
+        fs::create_dir_all(&shard).unwrap();
+        let object = shard.join("a".repeat(128));
+        fs::write(&object, b"object").unwrap();
+        let moved = dir.path().join("moved");
+
+        tokio::task::block_in_place(|| {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|workers| {
+                workers.spawn(|| {
+                    start.wait();
+                    for _ in 0..256 {
+                        fs::rename(&object, &moved).unwrap();
+                        fs::rename(&moved, &object).unwrap();
+                        #[cfg(unix)]
+                        {
+                            fs::rename(&shard, &moved).unwrap();
+                            fs::rename(&moved, &shard).unwrap();
+                        }
+                    }
+                });
+                start.wait();
+                for _ in 0..256 {
+                    store.trim(OBJECT_BUDGET).unwrap();
+                }
+            });
+        });
+
+        store.clear().await.unwrap();
+        assert!(!root.exists());
+        tokio::task::block_in_place(|| store.trim(0)).unwrap();
     }
 
     #[tokio::test]

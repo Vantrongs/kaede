@@ -18,6 +18,7 @@
 
 import FileStructure from "@/constants/file-structure.ts";
 import { regenerateConfigFile } from "@/lib/configs/scopes/regenerate-config-file.ts";
+import { setConfigStoreBlocked } from "@/lib/configs/sync.ts";
 import FileManager from "@/lib/file-manager";
 import Hooks from "@/lib/hooks";
 import Schemas from "@/lib/schemas";
@@ -29,7 +30,18 @@ export async function getMain(properties?: Partial<{
   "parsedFile"   : ParsedFile;
 }>, regenerate = regenerateConfigFile): Promise<ConfigType> {
   const baseDirectory: string = properties?.baseDirectory ?? FileManager.getBaseDirectory();
-  const parsedFile: ParsedFile | undefined = properties?.parsedFile;
+  const config = await readConfig(baseDirectory, properties?.parsedFile, regenerate);
+
+  setConfigStoreBlocked(false, baseDirectory);
+
+  return config;
+}
+
+async function readConfig(
+  baseDirectory: string,
+  parsedFile: ParsedFile | undefined,
+  regenerate: typeof regenerateConfigFile,
+): Promise<ConfigType> {
   const configFileDirectory = FileManager.join(baseDirectory, FileStructure.Files.Config);
 
   const hooksResult: "continue" | ConfigType | undefined =

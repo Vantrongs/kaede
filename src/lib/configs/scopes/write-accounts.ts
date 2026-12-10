@@ -42,15 +42,10 @@ type AccountWrite = {
 };
 
 export function writeAccounts(input: AccountWrite): Promise<boolean> {
-  return serializeWrite(() => persistAccounts(input));
+  return serializeWrite(() => persistAccounts(input)).then(() => true, () => false);
 }
 
-async function persistAccounts({ accounts, baseDirectory }: AccountWrite): Promise<boolean> {
-  const accountsPath: string = FileManager.join(
-    baseDirectory ?? FileManager.getBaseDirectory(),
-    FileStructure.Files.Accounts,
-  );
-
+async function persistAccounts({ accounts, baseDirectory }: AccountWrite): Promise<void> {
   for (const [index, entry] of accounts.entries()) {
     const account: AccountType | false = Schemas.validate.account({
       "value": entry,
@@ -62,34 +57,24 @@ async function persistAccounts({ accounts, baseDirectory }: AccountWrite): Promi
     });
 
     if (account === false) {
-      log.error(
-        __PRE_BUNDLED_FILENAME__,
-        "Refusing to write the accounts file since an entry is not valid",
-      );
-
-      return false;
+      throw new Error(`Invalid accounts file entry at index ${index}`);
     }
   }
 
   try {
-    await publishText(
-      accountsPath,
-      JSON.stringify(accounts, null, 2),
-      true,
+    const accountsPath = FileManager.join(
+      baseDirectory ?? FileManager.getBaseDirectory(),
+      FileStructure.Files.Accounts,
     );
-  } catch (error: unknown) {
+
+    await publishText(accountsPath, JSON.stringify(accounts, null, 2), true);
+  } catch (error) {
     log.error(
-      __PRE_BUNDLED_FILENAME__,
-      "Failed to write the accounts file:",
-      Errors.prettify(error),
+      __PRE_BUNDLED_FILENAME__, "Failed to write the accounts file:", Errors.prettify(error),
     );
-
-    return false;
+    throw error;
   }
-
   log.debug(__PRE_BUNDLED_FILENAME__, "Successfully wrote the accounts file");
-
-  return true;
 }
 
 export function updateAccounts(
@@ -103,8 +88,10 @@ export function updateAccounts(
       return current;
     }
 
-    if (!await persistAccounts({ "accounts": next })) {
-      throw new Error("Failed to save the updated accounts");
+    try {
+      await persistAccounts({ "accounts": next });
+    } catch (error) {
+      throw new Error("Failed to save the updated accounts", { "cause": error });
     }
 
     return next;

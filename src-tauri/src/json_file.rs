@@ -8,10 +8,7 @@ use std::{
 
 #[cfg(windows)]
 fn private_stage(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
-    use std::{
-        ffi::c_void,
-        os::windows::{ffi::OsStrExt, io::FromRawHandle},
-    };
+    use std::{ffi::c_void, os::windows::io::FromRawHandle};
     #[repr(C)]
     struct Attributes {
         length: u32,
@@ -43,8 +40,7 @@ fn private_stage(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
     // A protected DACL with one OWNER RIGHTS ACE applies before any handle can open the file.
     let sddl: Vec<_> = "D:P(A;;FA;;;OW)\0".encode_utf16().collect();
     tempfile::Builder::new().make_in(parent, |path| {
-        let wide =
-            crate::file_system::verbatim_path(&path.as_os_str().encode_wide().collect::<Vec<_>>())?;
+        let wide = crate::file_system::wide_absolute_path(path)?;
         let mut attrs = Attributes {
             length: size_of::<Attributes>() as u32,
             descriptor: std::ptr::null_mut(),
@@ -365,7 +361,8 @@ mod tests {
     #[test]
     fn private_windows_publications_have_only_the_owner_rights_ace() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("accounts.json");
+        let parent = dir.path().join("..").join(dir.path().file_name().unwrap());
+        let path = parent.join("accounts.json");
         fs::write(&path, "{").unwrap();
         write(
             &path,
