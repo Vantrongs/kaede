@@ -50,7 +50,6 @@ struct JsonFileInfo {
     name: Option<String>,
 }
 
-#[tauri::command]
 pub async fn get_locales(directory: String) -> Result<Vec<ItemInfo>, String> {
     let mut entries = fs::read_dir(&directory)
         .await

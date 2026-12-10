@@ -23,7 +23,6 @@ pub enum UnzipOutcome {
 }
 
 // Reads a file inside the archive without extracting the whole archive
-#[tauri::command]
 pub async fn read_archive_entry(
     archive_path: String,
     entry_path: String,
@@ -206,7 +205,6 @@ impl Extraction {
     }
 }
 
-#[tauri::command]
 pub async fn unzip_files(archive_files: Vec<ArchiveFile>, target_dir_path: String) -> UnzipOutcome {
     let result = tokio::task::spawn_blocking(move || {
         let mut extraction = Extraction::new(Path::new(&target_dir_path))?;

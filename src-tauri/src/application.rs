@@ -28,7 +28,11 @@ pub fn get_application_directory_info(app: &tauri::AppHandle) -> Result<(PathBuf
     Ok((app.path().app_data_dir().map_err(|e| e.to_string())?, false))
 }
 
-pub fn get_basic_state(app: &tauri::AppHandle, base_directory: PathBuf, portable: bool) -> InitialStateBasic {
+fn get_basic_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    base_directory: PathBuf,
+    portable: bool,
+) -> InitialStateBasic {
     InitialStateBasic {
         launcher_version: app.package_info().version.to_string(),
         base_directory  : base_directory.to_string_lossy().to_string(),
@@ -79,11 +83,10 @@ impl PreloadedState {
     }
 }
 
-#[tauri::command]
-pub async fn get_initial_state(
-    app: tauri::AppHandle,
-    preloaded_state: tauri::State<'_, PreloadedState>,
+pub async fn get_initial_state<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
 ) -> Result<InitialState, String> {
+    let preloaded_state = app.state::<PreloadedState>();
     let handle = preloaded_state.initial_configs.lock().unwrap().take();
     let parsed_configs = match handle {
         Some(actual_handle) => match actual_handle.await {
@@ -95,7 +98,7 @@ pub async fn get_initial_state(
 
     let executable_hash = startup_hash(APPLICATION_HASH.get_or_try_init(get_executable_hash).await);
     let basic_state = get_basic_state(
-        &app,
+        app,
         preloaded_state.base_directory.clone(),
         preloaded_state.portable,
     );

@@ -2,12 +2,13 @@
 /// ATTENTION: AI-generated (by Claude Fable 5 on 'max' reasoning)
 ///
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use crate::ipc_dispatch::{emit, ProcessEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shared_child::SharedChild;
@@ -15,10 +16,11 @@ use std::{
     io::{BufReader, Read, Write},
     process::{ChildStdin, ExitStatus},
 };
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_shellx::{process::Command, ShellExt};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 
+const OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(100);
 
 #[derive(Deserialize)]
@@ -66,7 +68,7 @@ pub struct ProcessDto {
     meta: Value,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OutputPayload {
     token: String,
@@ -75,7 +77,7 @@ struct OutputPayload {
     lines: Vec<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ErrorPayload {
     token: String,
@@ -83,7 +85,7 @@ struct ErrorPayload {
     message: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExitPayload {
     token: String,
@@ -99,8 +101,8 @@ fn into_line(bytes: &[u8]) -> String {
     line
 }
 
-fn flush_output(
-    app: &AppHandle,
+async fn flush_output<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
     token: &str,
     pid: u32,
     stdout: &mut Vec<String>,
@@ -111,29 +113,47 @@ fn flush_output(
             continue;
         }
 
-        let _ = app.emit(
-            "process-output",
+        let _ = emit(
+            app,
+            ProcessEvent::Output,
             OutputPayload {
                 token: token.to_owned(),
                 pid,
                 stream,
                 lines: std::mem::take(pending),
             },
-        );
+        )
+        .await;
     }
 }
 
-#[tauri::command]
-pub async fn spawn_process(
-    app: AppHandle,
-    registry: State<'_, ProcessRegistry>,
+async fn emit_error<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
+    token: &str,
+    pid: u32,
+    message: String,
+) {
+    let _ = emit(
+        app,
+        ProcessEvent::Error,
+        ErrorPayload {
+            token: token.to_owned(),
+            pid,
+            message,
+        },
+    )
+    .await;
+}
+
+pub async fn spawn_process<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
     spec: SpawnSpec,
 ) -> Result<ProcessDto, String> {
-    let command = build_command(&app, spec.program, spec.args, spec.cwd, spec.env)?;
+    let command = build_command(app, spec.program, spec.args, spec.cwd, spec.env)?;
     let child = Arc::new(SharedChild::spawn(&mut command.into()).map_err(|e| e.to_string())?);
     let pid = child.id();
     let stdin = Arc::new(AsyncMutex::new(child.take_stdin().expect("piped stdin")));
-    let mut output = ProcessOutput::start(&child).map_err(|e| {
+    let output = ProcessOutput::start(&child).map_err(|e| {
         let _ = child.kill();
         let _ = child.wait();
         e.to_string()
@@ -146,7 +166,7 @@ pub async fn spawn_process(
         meta: spec.meta.clone(),
     };
 
-    registry.0.lock().unwrap().insert(
+    app.state::<ProcessRegistry>().0.lock().unwrap().insert(
         pid,
         ProcessEntry {
             token: spec.token.clone(),
@@ -157,71 +177,79 @@ pub async fn spawn_process(
         },
     );
 
-    let (token, kind, app) = (spec.token, dto.kind.clone(), app.clone());
-    tauri::async_runtime::spawn(async move {
-        let mut stdout_pending: Vec<String> = Vec::new();
-        let mut stderr_pending: Vec<String> = Vec::new();
-
-        let mut interval = tokio::time::interval(TICK);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        let mut pending_bytes = 0;
-        loop {
-            tokio::select! {
-                event = output.next() => match event {
-                    Some((stream, Ok(line))) => {
-                        pending_bytes += line.len() + 1;
-                        if stream == "stdout" { stdout_pending.push(line); } else { stderr_pending.push(line); }
-                        if pending_bytes < 64 * 1024 { continue; }
-                    }
-                    Some((_, Err(message))) => {
-                        flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-                        let _ = app.emit("process-error", ErrorPayload { token: token.clone(), pid, message });
-                    }
-                    None => break,
-                },
-                _ = interval.tick(), if pending_bytes > 0 => {}
-            }
-            flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-            pending_bytes = 0;
-        }
-        flush_output(&app, &token, pid, &mut stdout_pending, &mut stderr_pending);
-        let status = output.status.take().expect("output ends after child exit");
-        drop(output);
-        app.state::<ProcessRegistry>().remove_exited(pid, &token);
-        let (code, signal) = match status {
-            Ok(status) => {
-                #[cfg(unix)]
-                let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-                #[cfg(not(unix))]
-                let signal = None;
-                (status.code(), signal)
-            }
-            Err(message) => {
-                let _ = app.emit(
-                    "process-error",
-                    ErrorPayload {
-                        token: token.clone(),
-                        pid,
-                        message,
-                    },
-                );
-                (None, None)
-            }
-        };
-        let _ = app.emit(
-            "process-exited",
-            ExitPayload {
-                token,
-                pid,
-                kind,
-                code,
-                signal,
-            },
-        );
-    });
-
+    tauri::async_runtime::spawn(forward_events(
+        app,
+        spec.token,
+        pid,
+        dto.kind.clone(),
+        output,
+    ));
     Ok(dto)
+}
+
+async fn forward_events<R: tauri::Runtime>(
+    app: &'static AppHandle<R>,
+    token: String,
+    pid: u32,
+    kind: String,
+    mut output: ProcessOutput,
+) {
+    let mut stdout_pending: Vec<String> = Vec::new();
+    let mut stderr_pending: Vec<String> = Vec::new();
+
+    let mut interval = tokio::time::interval(TICK);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut pending_bytes = 0;
+    loop {
+        let error = tokio::select! {
+            event = output.next() => match event {
+                Some((stream, Ok(line))) => {
+                    pending_bytes += line.len() + 1;
+                    if stream == "stdout" { stdout_pending.push(line); } else { stderr_pending.push(line); }
+                    if pending_bytes < OUTPUT_BATCH_BYTES { continue; }
+                    None
+                }
+                Some((_, Err(message))) => Some(message),
+                None => break,
+            },
+            _ = interval.tick(), if pending_bytes > 0 => None,
+        };
+        flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending).await;
+        pending_bytes = 0;
+        if let Some(message) = error {
+            emit_error(app, &token, pid, message).await;
+        }
+    }
+    flush_output(app, &token, pid, &mut stdout_pending, &mut stderr_pending).await;
+    let status = output.status.take().expect("output ends after child exit");
+    drop(output);
+    app.state::<ProcessRegistry>().remove_exited(pid, &token);
+    let (code, signal) = match status {
+        Ok(status) => {
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal = None;
+            (status.code(), signal)
+        }
+        Err(message) => {
+            emit_error(app, &token, pid, message).await;
+            (None, None)
+        }
+    };
+    let _ = emit(
+        app,
+        ProcessEvent::Exited,
+        ExitPayload {
+            token,
+            pid,
+            kind,
+            code,
+            signal,
+        },
+    )
+    .await;
 }
 
 #[tauri::command]
@@ -259,9 +287,8 @@ pub enum StdinData {
     Bytes(Vec<u8>),
 }
 
-#[tauri::command]
 pub async fn write_process(
-    registry: State<'_, ProcessRegistry>,
+    registry: &ProcessRegistry,
     pid: u32,
     data: StdinData,
 ) -> Result<(), String> {
@@ -303,9 +330,11 @@ pub struct RunResult {
     stderr: String,
 }
 
-#[tauri::command]
-pub async fn run_process(app: AppHandle, spec: RunSpec) -> Result<RunResult, String> {
-    let command = build_command(&app, spec.program, spec.args, spec.cwd, spec.env)?;
+pub async fn run_process<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    spec: RunSpec,
+) -> Result<RunResult, String> {
+    let command = build_command(app, spec.program, spec.args, spec.cwd, spec.env)?;
     let output = command.output().await.map_err(|e| e.to_string())?;
 
     Ok(RunResult {
@@ -316,8 +345,8 @@ pub async fn run_process(app: AppHandle, spec: RunSpec) -> Result<RunResult, Str
     })
 }
 
-fn build_command(
-    app: &AppHandle,
+fn build_command<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     program: Program,
     args: Vec<String>,
     cwd: Option<PathBuf>,
@@ -340,12 +369,70 @@ fn build_command(
 type OutputLine = (&'static str, Result<String, String>);
 
 const PIPE_DRAIN: Duration = Duration::from_millis(200);
+const MAX_POST_EXIT_BYTES: usize = 1024 * 1024;
+
+struct PostExitDrain {
+    pre_queued: VecDeque<OutputLine>,
+    wait_remaining: Duration,
+    bytes_remaining: usize,
+}
+
+// An interval tick can cancel the receive. Charge that wait before flushing output.
+struct PipeWait<'a> {
+    remaining: &'a mut Duration,
+    started: tokio::time::Instant,
+}
+
+impl Drop for PipeWait<'_> {
+    fn drop(&mut self) {
+        *self.remaining = self.remaining.saturating_sub(self.started.elapsed());
+    }
+}
+
+impl PostExitDrain {
+    async fn next(&mut self, lines: &mut mpsc::Receiver<OutputLine>) -> Option<OutputLine> {
+        if let Some(line) = self.pre_queued.pop_front() {
+            return Some(line);
+        }
+        if self.bytes_remaining == 0 {
+            lines.close();
+            return None;
+        }
+        let line = match lines.try_recv() {
+            Ok(line) => line,
+            Err(mpsc::error::TryRecvError::Disconnected) => return None,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let wait = self.wait_remaining;
+                if wait.is_zero() {
+                    lines.close();
+                    lines.try_recv().ok()
+                } else {
+                    let _wait = PipeWait {
+                        remaining: &mut self.wait_remaining,
+                        started: tokio::time::Instant::now(),
+                    };
+                    tokio::select! {
+                        biased;
+                        line = lines.recv() => line,
+                        _ = tokio::time::sleep(wait) => {
+                            lines.close();
+                            lines.try_recv().ok()
+                        }
+                    }
+                }?
+            }
+        };
+        let (Ok(text) | Err(text)) = &line.1;
+        self.bytes_remaining = self.bytes_remaining.saturating_sub(text.len() + 1);
+        Some(line)
+    }
+}
 
 struct ProcessOutput {
     lines: mpsc::Receiver<OutputLine>,
     exit: oneshot::Receiver<std::io::Result<ExitStatus>>,
     status: Option<Result<ExitStatus, String>>,
-    deadline: tokio::time::Instant,
+    drain: Option<PostExitDrain>,
 }
 
 impl ProcessOutput {
@@ -368,7 +455,7 @@ impl ProcessOutput {
             lines,
             exit,
             status: None,
-            deadline: tokio::time::Instant::now(),
+            drain: None,
         })
     }
 
@@ -387,18 +474,22 @@ impl ProcessOutput {
                     .map_err(|e| e.to_string())
                     .and_then(|s| s.map_err(|e| e.to_string())),
             );
-            self.deadline = tokio::time::Instant::now() + PIPE_DRAIN;
         }
-        if tokio::time::Instant::now() < self.deadline {
-            tokio::select! {
-                biased;
-                line = self.lines.recv() => return line,
-                _ = tokio::time::sleep_until(self.deadline) => {}
+        let drain = self.drain.get_or_insert_with(|| {
+            // A pipe reader can refill each slot as soon as try_recv frees it.
+            let occupied = self.lines.max_capacity() - self.lines.capacity();
+            let mut pre_queued = VecDeque::new();
+            for _ in 0..occupied {
+                let Ok(line) = self.lines.try_recv() else { break };
+                pre_queued.push_back(line);
             }
-        }
-        // Freeze the queue so a surviving descendant cannot extend the drain.
-        self.lines.close();
-        self.lines.try_recv().ok()
+            PostExitDrain {
+                pre_queued,
+                wait_remaining: PIPE_DRAIN,
+                bytes_remaining: MAX_POST_EXIT_BYTES,
+            }
+        });
+        drain.next(&mut self.lines).await
     }
 }
 
@@ -443,6 +534,172 @@ impl ProcessRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc_dispatch::{
+        tests::{invoke, queued_dispatcher},
+        MAX_OUTPUT_BATCHES,
+    };
+    use tauri::{
+        ipc::InvokeResponse,
+        test::{mock_builder, mock_context, noop_assets, MockRuntime},
+        Listener,
+    };
+
+    fn listen_for_process_events(
+        app: &AppHandle<MockRuntime>,
+        sent: &std::sync::mpsc::Sender<String>,
+    ) {
+        for event in ["process-output", "process-error", "process-exited"] {
+            let sent = sent.clone();
+            app.listen(event, move |message| {
+                let payload: Value = serde_json::from_str(message.payload()).unwrap();
+                match event {
+                    "process-output" => {
+                        for line in payload["lines"].as_array().unwrap() {
+                            sent.send(line.as_str().unwrap().trim_end().to_owned())
+                                .unwrap();
+                        }
+                    }
+                    "process-error" => sent
+                        .send(payload["message"].as_str().unwrap().into())
+                        .unwrap(),
+                    _ => sent.send(event.into()).unwrap(),
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn backpressured_output_yields_to_a_reply_and_delivers_all_trailing_lines() {
+        static APP: std::sync::OnceLock<AppHandle<MockRuntime>> = std::sync::OnceLock::new();
+        let (dispatcher, tasks, workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(ProcessRegistry::default())
+            .manage(dispatcher)
+            .invoke_handler(crate::bind_at_dispatch(&APP, |_| false))
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        listen_for_process_events(handle, &sent);
+
+        let (tx, lines) = mpsc::channel(32);
+        let padding = " ".repeat(OUTPUT_BATCH_BYTES);
+        for i in 0..=MAX_OUTPUT_BATCHES {
+            tx.try_send(("stdout", Ok(format!("{i}{padding}"))))
+                .unwrap();
+        }
+        let count = MAX_OUTPUT_BATCHES + 1 + lines.max_capacity() * 2;
+        let trailing = (MAX_OUTPUT_BATCHES + 1..count)
+            .map(|i| format!("{i}\n"))
+            .collect::<String>();
+        read_pipe(std::io::Cursor::new(trailing), tx, "stdout").unwrap();
+        let (done, exit) = oneshot::channel();
+        done.send(Ok(ExitStatus::default())).unwrap();
+        let output = ProcessOutput {
+            lines,
+            exit,
+            status: None,
+            drain: None,
+        };
+        let mut forward = std::pin::pin!(forward_events(
+            handle,
+            "token".into(),
+            1,
+            "test".into(),
+            output
+        ));
+        assert!(futures_util::poll!(&mut forward).is_pending());
+
+        tokio::time::sleep(PIPE_DRAIN).await;
+        invoke(
+            window.as_ref(),
+            "hash_request_md5",
+            b"abc".to_vec().into(),
+            move |reply| {
+                let InvokeResponse::Ok(body) = reply else {
+                    panic!("hash failed")
+                };
+                sent.send(body.deserialize::<String>().unwrap()).unwrap();
+            },
+        );
+        workers.try_recv().unwrap().await;
+        tasks.try_recv().unwrap()();
+        assert_eq!(
+            received.try_recv().unwrap(),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            (0..MAX_OUTPUT_BATCHES)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), forward)
+            .await
+            .unwrap();
+        tasks.try_recv().unwrap()();
+        let remaining = (MAX_OUTPUT_BATCHES..count)
+            .map(|i| i.to_string())
+            .chain(std::iter::once("process-exited".into()));
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            remaining.collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn pipe_error_is_delivered_while_the_child_is_running() {
+        static APP: std::sync::OnceLock<AppHandle<MockRuntime>> = std::sync::OnceLock::new();
+        let (dispatcher, tasks, _workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(ProcessRegistry::default())
+            .manage(dispatcher)
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        let (sent, received) = std::sync::mpsc::channel();
+        listen_for_process_events(handle, &sent);
+
+        let (tx, lines) = mpsc::channel(2);
+        let (done, exit) = oneshot::channel();
+        let output = ProcessOutput {
+            lines,
+            exit,
+            status: None,
+            drain: None,
+        };
+        let mut forward = std::pin::pin!(forward_events(
+            handle,
+            "token".into(),
+            1,
+            "test".into(),
+            output
+        ));
+        tx.try_send(("stderr", Ok("before error".into()))).unwrap();
+        tx.try_send(("stderr", Err("pipe failed".into()))).unwrap();
+        assert!(futures_util::poll!(&mut forward).is_pending());
+        tasks.try_recv().unwrap()();
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["before error", "pipe failed"]
+        );
+
+        tx.try_send(("stdout", Ok("still running".into()))).unwrap();
+        drop(tx);
+        done.send(Err(std::io::Error::other("wait failed")))
+            .unwrap();
+        forward.await;
+        tasks.try_recv().unwrap()();
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            ["still running", "wait failed", "process-exited"]
+        );
+    }
+
     #[tokio::test]
     async fn expired_drain_delivers_all_queued_lines() {
         let (tx, lines) = mpsc::channel(2);
@@ -450,7 +707,7 @@ mod tests {
             lines,
             exit: oneshot::channel().1,
             status: Some(Err("child wait failed".into())),
-            deadline: tokio::time::Instant::now() - PIPE_DRAIN,
+            drain: None,
         };
         tx.try_send(("stdout", Ok("last message".into()))).unwrap();
         tx.try_send(("stderr", Ok("crash details".into()))).unwrap();
@@ -458,12 +715,83 @@ mod tests {
             output.next().await.unwrap(),
             ("stdout", Ok("last message".into()))
         );
-        assert!(tx.is_closed());
         assert_eq!(
             output.next().await.unwrap(),
             ("stderr", Ok("crash details".into()))
         );
+        let mut idle = std::pin::pin!(output.next());
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        assert!(tokio::time::timeout(Duration::from_secs(3), idle)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn post_exit_drain_preserves_diagnostic_after_large_pipe_record() {
+        let (tx, lines) = mpsc::channel(1);
+        tx.try_send(("stdout", Ok("ready".into()))).unwrap();
+        let record = "x".repeat(512 * 1024);
+        let trailing = format!("{record}\ndiagnostic\n");
+        read_pipe(std::io::Cursor::new(trailing), tx, "stdout").unwrap();
+        let mut output = ProcessOutput {
+            lines,
+            exit: oneshot::channel().1,
+            status: Some(Ok(ExitStatus::default())),
+            drain: None,
+        };
+        assert_eq!(output.next().await.unwrap().1, Ok("ready".into()));
+        assert_eq!(output.next().await.unwrap().1, Ok(record));
+        assert_eq!(output.next().await.unwrap().1, Ok("diagnostic".into()));
         assert!(output.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_exit_byte_budget_exempts_prequeued_lines_and_charges_empty_lines_and_errors() {
+        let (tx, lines) = mpsc::channel(3);
+        let mut output = ProcessOutput {
+            lines,
+            exit: oneshot::channel().1,
+            status: Some(Ok(ExitStatus::default())),
+            drain: None,
+        };
+        let prequeued = "a".repeat(MAX_POST_EXIT_BYTES + 1);
+        tx.try_send(("stdout", Ok(prequeued.clone()))).unwrap();
+        assert_eq!(output.next().await.unwrap().1, Ok(prequeued));
+
+        let error = "b".repeat(MAX_POST_EXIT_BYTES - 2);
+        tx.try_send(("stderr", Err(error.clone()))).unwrap();
+        tx.try_send(("stdout", Ok(String::new()))).unwrap();
+        tx.try_send(("stdout", Ok("over budget".into()))).unwrap();
+        assert_eq!(output.next().await.unwrap().1, Err(error));
+        assert_eq!(output.next().await.unwrap().1, Ok(String::new()));
+        assert!(output.next().await.is_none());
+        assert!(tx.is_closed());
+    }
+
+    #[tokio::test]
+    async fn post_exit_wait_charges_canceled_receives_and_excludes_time_between_calls() {
+        let (tx, lines) = mpsc::channel(1);
+        let mut output = ProcessOutput {
+            lines,
+            exit: oneshot::channel().1,
+            status: Some(Ok(ExitStatus::default())),
+            drain: None,
+        };
+        tx.try_send(("stdout", Ok("ready".into()))).unwrap();
+        assert_eq!(output.next().await.unwrap().1, Ok("ready".into()));
+        tokio::time::sleep(PIPE_DRAIN).await;
+        {
+            let mut receive = std::pin::pin!(output.next());
+            assert!(futures_util::poll!(&mut receive).is_pending());
+            tokio::time::sleep(PIPE_DRAIN).await;
+        }
+        assert_eq!(
+            futures_util::poll!(std::pin::pin!(output.next())),
+            std::task::Poll::Ready(None)
+        );
+        assert!(tx.is_closed());
     }
 
     #[cfg(unix)]
@@ -495,6 +823,109 @@ mod tests {
         drain.unwrap();
         assert_eq!(lines, ["ready"]);
         assert_eq!(output.status.unwrap().unwrap().code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_inherited_pipes_release_the_process_registry_and_report_exit() {
+        use std::{os::fd::AsFd, os::unix::process::CommandExt, process::Stdio, time::Instant};
+
+        struct ProcessGroup(i32);
+        impl Drop for ProcessGroup {
+            fn drop(&mut self) {
+                // The shell leads a private group containing its background writer and any sleep.
+                unsafe { libc::kill(-self.0, libc::SIGKILL) };
+            }
+        }
+
+        static APP: std::sync::OnceLock<AppHandle<MockRuntime>> = std::sync::OnceLock::new();
+        let (dispatcher, tasks, _workers) = queued_dispatcher();
+        let app = mock_builder()
+            .manage(ProcessRegistry::default())
+            .manage(dispatcher)
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let handle = APP.get_or_init(|| app.handle().clone());
+        let registry = handle.state::<ProcessRegistry>();
+        let (sent, received) = std::sync::mpsc::channel();
+        let ready = sent.clone();
+        app.listen("process-output", move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap();
+            if payload["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| line == "ready")
+            {
+                ready.send(None).unwrap();
+            }
+        });
+        app.listen("process-exited", move |event| {
+            let payload: Value = serde_json::from_str(event.payload()).unwrap();
+            sent.send(Some(payload["code"].as_i64().unwrap())).unwrap();
+        });
+
+        for script in [
+            "while true; do echo tick; sleep 0.05; done & echo ready; exit 7",
+            "yes & echo ready; exit 7",
+        ] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let group = ProcessGroup(pid.try_into().unwrap());
+            // Keep the pipe open so closing the production reader cannot terminate yes via SIGPIPE.
+            let _reader = child
+                .stdout
+                .as_ref()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap();
+            let child = Arc::new(SharedChild::new(child).unwrap());
+            let output = ProcessOutput::start(&child).unwrap();
+            registry.0.lock().unwrap().insert(
+                pid,
+                ProcessEntry {
+                    token: script.into(),
+                    kind: "test".into(),
+                    meta: Value::Null,
+                    stdin: Arc::new(AsyncMutex::new(child.take_stdin().unwrap())),
+                    child,
+                },
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            tauri::async_runtime::spawn(forward_events(
+                handle,
+                script.into(),
+                pid,
+                "test".into(),
+                output,
+            ));
+            for expected in [None, Some(7)] {
+                loop {
+                    if let Ok(event) = received.try_recv() {
+                        assert_eq!(event, expected, "{script}");
+                        break;
+                    }
+                    tasks
+                        .recv_timeout(
+                            deadline
+                                .checked_duration_since(Instant::now())
+                                .expect("process exit deadline expired"),
+                        )
+                        .expect("timed out waiting for process events")();
+                }
+            }
+            assert!(Instant::now() <= deadline, "{script}");
+            assert!(!registry.0.lock().unwrap().contains_key(&pid));
+            assert_eq!(unsafe { libc::kill(-group.0, 0) }, 0, "{script}");
+        }
     }
 
     #[cfg(unix)]

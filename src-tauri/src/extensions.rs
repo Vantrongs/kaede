@@ -102,7 +102,6 @@ fn read_archive(path: &Path) -> Result<(serde_json::Value, String), String> {
     Ok((metadata, code))
 }
 
-#[tauri::command]
 pub async fn read_extensions(extensions_dir_path: String) -> Result<ExtensionsReadResult, String> {
     let extensions_dir = PathBuf::from(extensions_dir_path);
 
