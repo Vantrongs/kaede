@@ -38,7 +38,7 @@ import { type LogBuffer, useLogStream } from "@/composables/use-log-stream.ts";
 import { InstanceLogsContextKey } from "@/constants/application.ts";
 import { GeneralSettings } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
-import { lineNumber } from "@/lib/logging/renderer.ts";
+import { lineNumber, lineNumberWidth } from "@/lib/logging/renderer.ts";
 import { globalStates } from "@/states/global.ts";
 
 const instanceLogs = inject<ShallowReactive<Record<string, LogBuffer>>>(InstanceLogsContextKey);
@@ -58,6 +58,7 @@ const lineHeight = computed(() => {
 const scrollRow = ref(0);
 const displayed = shallowRef<SearchRows>({ "list": [] });
 const filtered = computed(() => displayed.value);
+const gutterWidth = computed(() => lineNumberWidth(filtered.value.list, filtered.value.dropped));
 let scanned = 0;
 
 watch([
@@ -227,7 +228,7 @@ GlobalInternals.logs.filtered = filtered;
     <div
       id="__log-viewer__inner"
       class="h-full w-full flex flex-col p-4"
-      :style="styles.widget"
+      :style="[styles.widget, { '--log-line-number-width': gutterWidth }]"
     >
       <LogHeader :size="filtered.list.length" :searcher="searcher" :status="status" />
       <div
@@ -257,7 +258,7 @@ GlobalInternals.logs.filtered = filtered;
             >
               <div
                 :id="`__log-viewer__log-line-number-${index}`"
-                class="w-12 shrink-0 select-none text-center"
+                class="min-w-12 w-[var(--log-line-number-width,3rem)] shrink-0 select-none px-1 text-center"
                 :style="{ 'color': globalStates.ui.widget.secondaryColor || '#D4D4D4' }"
               >
                 {{ lineNumber(filtered.list[position + index], filtered.dropped) }}

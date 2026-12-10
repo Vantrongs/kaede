@@ -33,6 +33,12 @@ export function lineNumber(row: LogLineType | undefined, dropped = 0): number | 
   return row ? row.index + dropped : "";
 }
 
+export function lineNumberWidth(rows: LogLineType[], dropped = 0): string {
+  const maxLineNumber = lineNumber(rows[rows.length - 1], dropped);
+
+  return `${Math.max(6, String(maxLineNumber).length + 2)}ch`;
+}
+
 function fitToWidth(text: string, width: number): string {
   if (text.length <= width) {
     return text.padEnd(width);

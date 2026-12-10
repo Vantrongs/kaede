@@ -40,7 +40,7 @@ const { resizeSection, toggleSection } = useLogResizer(characterElement);
     </div>
     <div
       id="__log-viewer__tab-section-line-number"
-      class="w-12 shrink-0 whitespace-pre text-center"
+      class="min-w-12 w-[var(--log-line-number-width,3rem)] shrink-0 whitespace-pre px-1 text-center"
     >
       #
     </div>

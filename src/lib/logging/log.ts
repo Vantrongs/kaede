@@ -12,15 +12,11 @@ function invokeLog(
   message: string,
   location: string,
 ): void {
-  /*
-   * We do not care about promises here
-   * Yeah, that can possibly lead to racing conditions...
-   */
   void invoke("plugin:log|log", {
     level,
     message,
     location,
-  });
+  }).catch(() => {});
 }
 
 const debugDisabled: LogMethodType = () => {};

@@ -7,12 +7,20 @@ import { GeneralSettings } from "@/constants/launcher.ts";
 
 import { createLogSink } from "./create-log-sink.ts";
 import { parseLine } from "./parser.ts";
-import { lineNumber, overlaySearch, tokenize } from "./renderer.ts";
+import { lineNumber, lineNumberWidth, overlaySearch, tokenize } from "./renderer.ts";
 
 const columns = {
   "partsShown": { "time": true, "level": false, "target": false, "message": true },
   "partsSize" : { "time": 2, "level": 5, "target": 5 },
 };
+
+test("the gutter fits the cumulative line number and its padding", () => {
+  const rows = [{ "raw": "", "index": 4 }, { "raw": "", "index": 42 }];
+
+  expect(lineNumberWidth([])).toBe("6ch");
+  expect(lineNumberWidth(rows)).toBe("6ch");
+  expect(lineNumberWidth(rows, 1_000_000 - 42)).toBe("9ch");
+});
 
 test("short truncation markers fit their columns", () => {
   const line = parseLine({ "raw": "12:00 | INFO | launcher | message", "index": 0 });

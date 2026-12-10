@@ -32,7 +32,7 @@ type LogStreamEventType =
 
 let activeId: number | undefined;
 let stopRunning: (() => void) | undefined;
-let finished: Promise<void> = Promise.resolve();
+let readyToStart: Promise<void> = Promise.resolve();
 
 function subscriptionId(): number {
   const [high, low] = crypto.getRandomValues(new Uint32Array(2));
@@ -59,11 +59,6 @@ export function useLogStream(active: () => boolean = () => true): {
   }
 
   async function start(id: number): Promise<void> {
-    if (id !== activeId) {
-      return;
-    }
-
-    const channel = new Channel<LogStreamEventType>;
     let registered = false;
     let stopping: Promise<boolean> | undefined;
 
@@ -86,12 +81,17 @@ export function useLogStream(active: () => boolean = () => true): {
       stopping = stopping
         ? stopping.then(stopped => (stopped && !registeredLate) || sendStop())
         : sendStop();
+      readyToStart = stopping.then(stopped => {
+        if (!stopped) {
+          // A replacement must reach LogTail::begin to cancel a tail whose stop failed.
+          release();
+        }
+
+        return released;
+      });
     }
 
-    stopRunning = stop;
-
-    // eslint-disable-next-line unicorn/prefer-add-event-listener
-    channel.onmessage = (event): void => {
+    function receive(event: LogStreamEventType): void {
       if (id !== activeId) {
         // A stop sent before Rust registered the tail can miss it.
         if (!registered && stopRunning === stop) {
@@ -125,13 +125,33 @@ export function useLogStream(active: () => boolean = () => true): {
           break;
         }
       }
-    };
+    }
 
+    // A late snapshot can queue another stop while this activation waits.
+    let pending: Promise<void>;
+
+    do {
+      pending = readyToStart;
+      await pending;
+    } while (pending !== readyToStart);
+
+    if (id !== activeId || !active()) {
+      return;
+    }
+
+    let release!: () => void;
+    const released = new Promise<void>(resolve => {
+      release = resolve;
+    });
+
+    stopRunning = stop;
     try {
-      await Logging.streamLogs(channel, id);
+      await Logging.streamLogs(new Channel(receive), id);
     } finally {
-      stopRunning = undefined;
-      await stopping;
+      release();
+      if (stopRunning === stop) {
+        stopRunning = undefined;
+      }
     }
   }
 
@@ -152,8 +172,7 @@ export function useLogStream(active: () => boolean = () => true): {
         }
       });
 
-      // The legacy backend has one tail slot. Drain its stream and stops before starting another.
-      finished = finished.then(() => start(id)).catch((error: unknown) => {
+      void start(id).catch((error: unknown) => {
         log.error(__PRE_BUNDLED_FILENAME__, "The log stream failed:", Errors.prettify(error));
       });
     }, { "immediate": true });
