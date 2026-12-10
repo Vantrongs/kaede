@@ -1542,20 +1542,32 @@ mod tests {
 
     #[tokio::test]
     async fn marker_removal_failure_preserves_the_transfer_result() {
+        #[cfg(windows)]
         fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
-            #[cfg(unix)]
-            let protected = {
-                use std::os::unix::fs::MetadataExt;
-                if marker.metadata().unwrap().uid() == 0 {
-                    // Root bypasses directory write permissions.
-                    let held = marker.with_extension("held");
-                    std::fs::rename(&marker, &held).unwrap();
-                    return Box::new(move || std::fs::rename(held, marker).unwrap());
-                }
-                marker.parent().unwrap().to_owned()
-            };
-            #[cfg(not(unix))]
-            let protected = marker.clone();
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            let file = std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&marker)
+                .unwrap();
+            Box::new(move || {
+                assert!(marker.is_file());
+                drop(file);
+            })
+        }
+
+        #[cfg(unix)]
+        fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
+            use std::os::unix::fs::MetadataExt;
+            if marker.metadata().unwrap().uid() == 0 {
+                // Root bypasses directory write permissions.
+                let held = marker.with_extension("held");
+                std::fs::rename(&marker, &held).unwrap();
+                return Box::new(move || std::fs::rename(held, marker).unwrap());
+            }
+            let protected = marker.parent().unwrap().to_owned();
             let original = protected.metadata().unwrap().permissions();
             let mut readonly = original.clone();
             readonly.set_readonly(true);

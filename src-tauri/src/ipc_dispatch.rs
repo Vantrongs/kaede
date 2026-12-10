@@ -82,6 +82,10 @@ fn run_callback(context: &str, action: impl FnOnce()) {
             .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("non-string panic");
         log::error!("{context} panicked: {message}");
+        if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(panic))) {
+            // The destructor's own panic payload could have the same destructor.
+            std::mem::forget(secondary);
+        }
     }
 }
 
@@ -520,10 +524,20 @@ pub(super) mod tests {
 
     #[test]
     fn panicking_action_does_not_escape_the_drain() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                std::panic::panic_any(PanicOnDrop);
+            }
+        }
+
         let (wake, tasks) = event_queue();
         let queue = Queue::new(wake);
         let (sent, received) = mpsc::channel();
         queue.push(Box::new(|| panic!("action failed"))).unwrap();
+        queue
+            .push(Box::new(|| std::panic::panic_any(PanicOnDrop)))
+            .unwrap();
         queue
             .push(Box::new(move || sent.send(()).unwrap()))
             .unwrap();
