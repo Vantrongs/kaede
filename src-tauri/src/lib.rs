@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use tauri::Manager;
 use log::{warn, error};
 
@@ -43,6 +44,7 @@ fn argument<'a, T: tauri::ipc::CommandArg<'a, R>, R: tauri::Runtime>(
 }
 
 fn bind_at_dispatch<R: tauri::Runtime>(
+    app: &'static OnceLock<tauri::AppHandle<R>>,
     other: impl Fn(Incoming<R>) -> bool,
 ) -> impl Fn(Incoming<R>) -> bool {
     move |invoke| {
@@ -52,9 +54,68 @@ fn bind_at_dispatch<R: tauri::Runtime>(
             .state::<ipc_dispatch::Dispatcher>()
             .inner()
             .clone();
+        let app = || app.get().expect("app initialized before the event loop");
+        macro_rules! bind {
+            ($module:ident :: $command:ident ($($key:ident),+)) => {
+                dispatcher.dispatch(invoke, |i| Ok($module::$command(
+                    $(argument(i, stringify!($command), stringify!($key))?),+
+                )))
+            };
+        }
         match invoke.message.command() {
             "fetch_http_document" => dispatcher.dispatch(invoke, http::fetch_document),
             "download_mrpack" => dispatcher.dispatch(invoke, modrinth::download_mrpack),
+            "get_initial_state" => {
+                dispatcher.dispatch(invoke, |_| Ok(application::get_initial_state(app())))
+            }
+            "spawn_process" => dispatcher.dispatch(invoke, |i| {
+                Ok(processes::spawn_process(
+                    app(),
+                    argument(i, "spawn_process", "spec")?,
+                ))
+            }),
+            "run_process" => dispatcher.dispatch(invoke, |i| {
+                Ok(processes::run_process(
+                    app(),
+                    argument(i, "run_process", "spec")?,
+                ))
+            }),
+            "write_process" => dispatcher.dispatch(invoke, |i| {
+                Ok(processes::write_process(
+                    app().state::<processes::ProcessRegistry>().inner(),
+                    argument(i, "write_process", "pid")?,
+                    argument(i, "write_process", "data")?,
+                ))
+            }),
+            "read_extensions" => bind!(extensions::read_extensions(extensionsDirPath)),
+            "finalize_initialization" => bind!(finalization::finalize_initialization(
+                baseDirectory,
+                folders,
+                javaBinary
+            )),
+            "get_java_major" => bind!(finalization::get_java_major(javaBinary)),
+            "detect_java_installations" => {
+                dispatcher.dispatch(invoke, |_| Ok(finalization::detect_java_installations()))
+            }
+            "hash_path" => bind!(hashing::hash_path(path, kind)),
+            "hash_request_sha256" => dispatcher.dispatch(invoke, |i| {
+                hashing::hash_request::<sha2::Sha256>(i.message.payload())
+            }),
+            "hash_request_sha1" => dispatcher.dispatch(invoke, |i| {
+                hashing::hash_request::<sha1::Sha1>(i.message.payload())
+            }),
+            "hash_request_md5" => dispatcher.dispatch(invoke, |i| {
+                hashing::hash_request::<md5::Md5>(i.message.payload())
+            }),
+            "get_locales" => bind!(translations::get_locales(directory)),
+            "read_archive_entry" => bind!(zip::read_archive_entry(archivePath, entryPath)),
+            "unzip_files" => dispatcher.dispatch(invoke, |i| {
+                let work = zip::unzip_files(
+                    argument(i, "unzip_files", "archiveFiles")?,
+                    argument(i, "unzip_files", "targetDirPath")?,
+                );
+                Ok(async move { Ok(work.await) })
+            }),
             "concurrently_download" => {
                 dispatcher.dispatch(invoke, downloads::concurrently_download)
             }
@@ -65,34 +126,15 @@ fn bind_at_dispatch<R: tauri::Runtime>(
             "stop_log_stream" => dispatcher.dispatch(invoke, logging::stop_log_stream),
             "get_system_memory" => dispatcher.dispatch(invoke, |_| Ok(system::get_system_memory())),
             "get_cpu_usage" => dispatcher.dispatch(invoke, |_| Ok(system::get_cpu_usage())),
-            "resize_image" => dispatcher.dispatch(invoke, |i| {
-                Ok(image::resize_image(
-                    argument(i, "resize_image", "imagePath")?,
-                    argument(i, "resize_image", "toWidth")?,
-                    argument(i, "resize_image", "toHeight")?,
-                    argument(i, "resize_image", "toDirectory")?,
-                ))
-            }),
-            "peek_mrpack" => dispatcher.dispatch(invoke, |i| {
-                Ok(modrinth::peek_mrpack(argument(
-                    i,
-                    "peek_mrpack",
-                    "archivePath",
-                )?))
-            }),
-            "verify_paths" => dispatcher.dispatch(invoke, |i| {
-                Ok(file_system::verify_paths(argument(
-                    i,
-                    "verify_paths",
-                    "paths",
-                )?))
-            }),
-            "verify_paths_hash" => dispatcher.dispatch(invoke, |i| {
-                Ok(file_system::verify_paths_hash(
-                    argument(i, "verify_paths_hash", "artifacts")?,
-                    argument(i, "verify_paths_hash", "algorithm")?,
-                ))
-            }),
+            "resize_image" => bind!(image::resize_image(
+                imagePath,
+                toWidth,
+                toHeight,
+                toDirectory
+            )),
+            "peek_mrpack" => bind!(modrinth::peek_mrpack(archivePath)),
+            "verify_paths" => bind!(file_system::verify_paths(paths)),
+            "verify_paths_hash" => bind!(file_system::verify_paths_hash(artifacts, algorithm)),
             "clear_mod_cache" => dispatcher.dispatch(invoke, |i| {
                 let store = argument::<tauri::State<mod_store::ModStore>, _>(
                     i,
@@ -125,6 +167,7 @@ pub fn run() {
         }
     }
 
+    static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
     let builder = tauri::Builder::default();
 
     // Tauri's default IPC sends every invoke as its own 'fetch', which is slow in WebView2.
@@ -154,15 +197,17 @@ pub fn run() {
     #[cfg(feature = "notifications")]
     let builder = builder.plugin(tauri_plugin_notification::init());
 
-    builder
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_upload::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // If user tries to open the launcher when it is already opened,
-            // then focus the already opened window
-            if let Some(window) = app.get_webview_window("main") {
-				warn!("An already opened Kaede process exists");
-                let _ = window.set_focus();
+            if let Err(error) = app.run_on_main_thread(|| {
+                if let Some(window) = APP.get().and_then(|app| app.get_webview_window("main")) {
+                    warn!("An already opened Kaede process exists");
+                    let _ = window.set_focus();
+                }
+            }) {
+                warn!("Could not focus the running launcher: {error}");
             }
         }))
         // 'true' makes the plugin accept any shell command
@@ -175,7 +220,6 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            app.manage(ipc_dispatch::Dispatcher::for_app(app.handle()));
             // Initially, checking whether the application is in a portable mode or not
             // was made by reading the window label to find a 'Portable' string, which
             // only took '225.60µs' on my laptop, not as slow as I thought.
@@ -284,41 +328,30 @@ pub fn run() {
         .manage(processes::ProcessRegistry::default())
         .manage(downloads::CancelFlags::default())
         // Register custom Tauri commands
-        .invoke_handler(bind_at_dispatch(tauri::generate_handler![
-            application::get_initial_state,
-            downloads::prepare_mrpack_install,
-            extensions::read_extensions,
-            finalization::finalize_initialization,
-            // TODO move to java::get_java_major and java::detect_java_installations
-            finalization::get_java_major,
-            finalization::detect_java_installations,
-            hashing::hash_path,
-            hashing::hash_request_sha256,
-            hashing::hash_request_sha1,
-            hashing::hash_request_md5,
-            // Used by 'hybrid_ipc.js'. If app commands ever get an ACL manifest
-            // ('tauri_build::AppManifest'), these two must be allowed for every window
-            #[cfg(any(windows, target_os = "linux"))]
-            ipc_batch::ipc_batch,
-            #[cfg(any(windows, target_os = "linux"))]
-            ipc_batch::ipc_batch_take,
-            logging::next_log_subscription_id,
-            processes::list_processes,
-            processes::spawn_process,
-            processes::kill_process,
-            processes::write_process,
-            processes::run_process,
-            translations::get_locales,
-            zip::read_archive_entry,
-            zip::unzip_files,
-        ]))
+        .invoke_handler(bind_at_dispatch(
+            &APP,
+            tauri::generate_handler![
+                downloads::prepare_mrpack_install,
+                // Used by 'hybrid_ipc.js'. If app commands ever get an ACL manifest
+                // ('tauri_build::AppManifest'), these two must be allowed for every window
+                #[cfg(any(windows, target_os = "linux"))]
+                ipc_batch::ipc_batch,
+                #[cfg(any(windows, target_os = "linux"))]
+                ipc_batch::ipc_batch_take,
+                logging::next_log_subscription_id,
+                processes::list_processes,
+                processes::kill_process,
+            ],
+        ))
         .build(tauri::generate_context!())
-        .expect("error building tauri application")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                if let Some(dispatcher) = app.try_state::<ipc_dispatch::Dispatcher>() {
-                    dispatcher.shutdown();
-                }
+        .expect("error building tauri application");
+    let handle = APP.get_or_init(|| app.handle().clone());
+    app.manage(ipc_dispatch::Dispatcher::for_app(handle));
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(dispatcher) = app.try_state::<ipc_dispatch::Dispatcher>() {
+                dispatcher.shutdown();
             }
-        });
+        }
+    });
 }

@@ -22,7 +22,6 @@ pub struct LauncherInitReport {
     pub java_major_source: &'static str,
 }
 
-#[tauri::command]
 pub async fn finalize_initialization(
     base_directory: String,
     folders: Vec<String>,
@@ -181,7 +180,6 @@ pub struct JavaMajorReport {
     pub source: &'static str,
 }
 
-#[tauri::command]
 pub async fn get_java_major(java_binary: String) -> Result<JavaMajorReport, String> {
     tokio::task::spawn_blocking(move || detect_java_major(&java_binary))
         .await
@@ -218,7 +216,6 @@ pub struct JavaInstallation {
     pub source: &'static str,
 }
 
-#[tauri::command]
 pub async fn detect_java_installations() -> Result<Vec<JavaInstallation>, String> {
     tokio::task::spawn_blocking(collect_java_installations)
         .await

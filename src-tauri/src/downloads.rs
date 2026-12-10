@@ -46,24 +46,25 @@ struct Owner {
 }
 
 impl Owner {
-    fn finish(&mut self, published: bool) -> std::io::Result<()> {
+    fn finish(&mut self, published: bool) {
         let Some((identity, marker)) = self.marker.take() else {
-            return Ok(());
+            return;
         };
         let mut transfers = self.stage.transfers.lock().unwrap();
         let transfer = transfers.remove(&identity).unwrap();
         drop(identity);
         let removed = marker.close();
-        transfer.done.send_replace(published && removed.is_ok());
-        removed
+        transfer.done.send_replace(published);
+        drop(transfers);
+        if let Err(error) = removed {
+            log::warn!("Cannot retire download marker: {error}");
+        }
     }
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Err(e) = self.finish(false) {
-            log::error!("Cannot retire download marker: {e}");
-        }
+        self.finish(false);
     }
 }
 
@@ -110,39 +111,43 @@ impl StagingDirectory {
             }
         };
         let path = directory.path().join(name);
-        match std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                let marker = tempfile::TempPath::from_path(path);
-                let identity = Arc::new(same_file::Handle::from_file(file)?);
-                transfers.insert(
-                    identity.clone(),
-                    Transfer {
-                        entry: entry.clone(),
-                        done: watch::channel(false).0,
-                    },
-                );
-                Ok(Claim::Owner(Owner {
-                    stage: stage.clone(),
-                    marker: Some((identity, marker)),
-                }))
-            }
+        let create = || {
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+        };
+        let file = match create() {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let identity = same_file::Handle::from_path(path)?;
-                let transfer = transfers
-                    .get(&identity)
-                    .ok_or_else(|| std::io::Error::other("Missing download owner"))?;
-                Ok(Claim::Waiting {
-                    matches: transfer.entry.same_transfer(entry),
-                    done: transfer.done.subscribe(),
-                })
+                let identity = same_file::Handle::from_path(&path)?;
+                if let Some(transfer) = transfers.get(&identity) {
+                    return Ok(Claim::Waiting {
+                        matches: transfer.entry.same_transfer(entry),
+                        done: transfer.done.subscribe(),
+                    });
+                }
+                // Creation, registration and retirement all hold this lock, so
+                // a marker without a transfer survived an earlier cleanup.
+                drop(identity);
+                std::fs::remove_file(&path)?;
+                create()?
             }
-            Err(e) => Err(e),
-        }
+            result => result?,
+        };
+        let marker = tempfile::TempPath::from_path(path);
+        let identity = Arc::new(same_file::Handle::from_file(file)?);
+        transfers.insert(
+            identity.clone(),
+            Transfer {
+                entry: entry.clone(),
+                done: watch::channel(false).0,
+            },
+        );
+        Ok(Claim::Owner(Owner {
+            stage: stage.clone(),
+            marker: Some((identity, marker)),
+        }))
     }
 }
 impl Drop for StagingDirectory {
@@ -963,12 +968,10 @@ async fn staged_transfer(
                 .await;
                 let published = result.is_ok();
                 tokio::task::spawn_blocking(move || {
-                    let removed = owner.finish(published);
+                    owner.finish(published);
                     drop((owner, staging));
-                    removed
                 })
                 .await
-                .map_err(DownloadError::other)?
                 .map_err(DownloadError::other)?;
                 return result;
             }
@@ -1575,6 +1578,110 @@ mod tests {
             if target.exists() {
                 std::fs::remove_dir(target).unwrap();
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn marker_removal_failure_preserves_the_transfer_result() {
+        #[cfg(windows)]
+        fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            let file = std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&marker)
+                .unwrap();
+            Box::new(move || {
+                assert!(marker.is_file());
+                drop(file);
+            })
+        }
+
+        #[cfg(unix)]
+        fn block_unlink(marker: PathBuf) -> Box<dyn FnOnce()> {
+            use std::os::unix::fs::MetadataExt;
+            if marker.metadata().unwrap().uid() == 0 {
+                // Root bypasses directory write permissions.
+                let held = marker.with_extension("held");
+                std::fs::rename(&marker, &held).unwrap();
+                return Box::new(move || std::fs::rename(held, marker).unwrap());
+            }
+            let protected = marker.parent().unwrap().to_owned();
+            let original = protected.metadata().unwrap().permissions();
+            let mut readonly = original.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&protected, readonly).unwrap();
+            Box::new(move || {
+                std::fs::set_permissions(protected, original).unwrap();
+                assert!(marker.is_file());
+            })
+        }
+
+        for (size, cancel_early) in [(2, false), (3, false), (2, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let staging = StagingDirectory::open(root.path()).unwrap();
+            let path = root.path().join("item");
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let entry = DownloadEntry {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                path: path.display().to_string(),
+                size: Some(size),
+                ..Default::default()
+            };
+            let (flag, mut cancel) = CancelSignal::channel();
+            let progress = Progress::default();
+            let (result, (mut waiter, unblock)) = tokio::join!(
+                download_one(&client, &entry, &progress, &mut cancel),
+                async {
+                    let (socket, _) = accept_request(&listener).await;
+                    let Claim::Waiting { done, .. } = staging
+                        .claim(path.file_name().unwrap(), &entry.validate().unwrap())
+                        .unwrap()
+                    else {
+                        panic!("missing owner")
+                    };
+                    let marker = staging
+                        .directory
+                        .directory
+                        .get()
+                        .unwrap()
+                        .path()
+                        .join("item");
+                    let unblock = block_unlink(marker);
+                    if cancel_early {
+                        flag.send_replace(true);
+                    } else {
+                        respond(socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                    }
+                    (done, unblock)
+                }
+            );
+            waiter.changed().await.unwrap();
+            assert_eq!(*waiter.borrow(), size == 2 && !cancel_early);
+            if cancel_early {
+                assert!(matches!(result, Err(DownloadError::Cancelled)));
+            } else if size == 3 {
+                assert!(matches!(result, Err(DownloadError::Integrity(_))));
+            } else {
+                result.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"ok");
+            }
+
+            unblock();
+            let name = path.file_name().unwrap();
+            let expected = entry.validate().unwrap();
+            let Claim::Owner(_takeover) = staging.claim(name, &expected).unwrap() else {
+                panic!("orphaned marker still has an owner");
+            };
+            assert!(matches!(
+                staging.claim(name, &expected).unwrap(),
+                Claim::Waiting { matches: true, .. }
+            ));
         }
     }
 

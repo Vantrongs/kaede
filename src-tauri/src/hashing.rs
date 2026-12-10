@@ -25,15 +25,8 @@ use md5::Md5;
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use tauri::ipc::{InvokeBody, Request};
+use tauri::ipc::InvokeBody;
 use tokio::sync::OnceCell;
-
-fn get_raw_bytes<'a>(request: &'a Request<'_>) -> Result<&'a [u8], String> {
-    match request.body() {
-        InvokeBody::Raw(bytes) => Ok(bytes),
-        InvokeBody::Json(_) => Err("Expected raw bytes".to_string()),
-    }
-}
 
 pub(crate) fn to_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -131,7 +124,6 @@ impl HashAlgorithm {
     }
 }
 
-#[tauri::command]
 pub async fn hash_path(path: String, kind: HashAlgorithm) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let file_path = Path::new(&path);
@@ -143,19 +135,14 @@ pub async fn hash_path(path: String, kind: HashAlgorithm) -> Result<String, Stri
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-pub async fn hash_request_sha256(request: Request<'_>) -> Result<String, String> {
-    Ok(hash_bytes::<Sha256>(get_raw_bytes(&request)?))
-}
-
-#[tauri::command]
-pub async fn hash_request_sha1(request: Request<'_>) -> Result<String, String> {
-    Ok(hash_bytes::<Sha1>(get_raw_bytes(&request)?))
-}
-
-#[tauri::command]
-pub async fn hash_request_md5(request: Request<'_>) -> Result<String, String> {
-    Ok(hash_bytes::<Md5>(get_raw_bytes(&request)?))
+pub fn hash_request<D: Digest>(
+    body: &InvokeBody,
+) -> Result<impl std::future::Future<Output = Result<String, String>>, tauri::ipc::InvokeError> {
+    let InvokeBody::Raw(bytes) = body else {
+        return Err("Expected raw bytes".into());
+    };
+    let bytes = bytes.clone();
+    Ok(async move { Ok(hash_bytes::<D>(&bytes)) })
 }
 
 #[cfg(test)]
