@@ -283,11 +283,8 @@ export function createUIClient(send: (ops: UIOp[], seq: number) => void): Client
       gui.getElement = (id: string): object | null => {
         requireString(id);
         if (!id) return null;
-        if (id === alias && root.values?.get("Id") === id && roots.connected(root)) {
-          return root.wrapper;
-        }
 
-        return roots.getElement(alias, id);
+        return roots.getElement(root, id);
       };
 
       return restrictUI(gui, interactive) as Omit<SafeDocument, "dispose">;

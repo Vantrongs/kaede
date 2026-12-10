@@ -66,18 +66,21 @@ test("iframe CSP and Ark enforce the active GET scopes in Chromium", async () =>
     const harness = await browserHarness();
 
     try {
-      for (const mode of ["ses", "worker"]) {
-        for (const setting of ["none", "get", "post", "dynamic-before", "dynamic-after"]) {
+      for (const setting of [
+        "none", "get", "post", "dynamic-before", "dynamic-after", "dynamic-same-turn",
+      ]) {
+        const policies: string[] = [];
+
+        for (const mode of ["ses", "worker"]) {
           hits.length = 0;
           const arguments_ = [mode, setting, server.url.origin].map(value => JSON.stringify(value))
             .join(",");
-          const source = await harness.view.evaluate(`cspContract(${arguments_})`);
           const allowed = setting === "get" || setting === "dynamic-before";
-          const scope = server.url.origin + "/allowed";
 
-          expect(source).toBe(allowed ? scope + " " + scope + "/" : "'none'");
+          policies.push(await harness.view.evaluate<string>(`cspContract(${arguments_})`));
           expect(hits).toEqual(allowed ? ["GET /allowed/pixel.png"] : []);
         }
+        expect(policies[1]).toBe(policies[0]);
       }
     } finally {
       harness.close();

@@ -72,6 +72,25 @@ test("Worker startup errors reject the outstanding evaluation immediately", asyn
   }
 }, 2000);
 
+test("a lifecycle hook throwing an unreadable value reports failure to the host", async () => {
+  const worker = new Worker(new URL("runtime.ts", import.meta.url).href);
+  const session = new WorkerSession(worker, async () => "", () => {}, () => {});
+
+  try {
+    await session.start("unreadable", `({
+      enable() {
+        try { scopedThis["ui::basic"](42); }
+        catch (error) { throw new Proxy(error, { get() { throw Error("Unreadable"); } }); }
+      }
+    })`, ["ui::basic"]);
+    const failure = await session.lifecycle("enable").catch((error: Error) => error.message);
+
+    expect(failure).toBe("Unknown error");
+  } finally {
+    session.dispose();
+  }
+}, 2000);
+
 test("10,000 UI mutations reach the native channel in one batch", async () => {
   const lengths: number[] = [];
   const worker = new Worker(new URL("runtime.ts", import.meta.url).href);

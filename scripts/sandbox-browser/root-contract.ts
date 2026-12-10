@@ -116,6 +116,20 @@ const workload = `(() => {
   root.appendChild(child);
   const group = gui.createDiv();
   root.appendChild(group);
+  const panelDoc = ui("panel");
+  const panel = panelDoc.getElement("panel");
+  const panelChild = panelDoc.createSpan();
+  panelChild.setId("panel-child");
+  panel.appendChild(panelChild);
+  root.appendChild(panel);
+  const checkPanel = () => {
+    for (const doc of [panelDoc, ui("panel")]) {
+      if (doc.getElement("panel-child") !== panelChild || doc.getElement("launcher") !== null) {
+        throw Error("Moved panel lookup escaped or lost its subtree");
+      }
+    }
+  };
+  checkPanel();
   const nested = ui("nested").getElement("nested");
   group.appendChild(nested);
   if (ui("nested").getElement("nested").getId() !== "nested") throw Error("Moved alias lost");
@@ -157,6 +171,7 @@ const workload = `(() => {
   }
   return {
     enable() {
+      checkPanel();
       remove();
       retainedSheet.setCSS("output { color: green }");
       const sibling = retained.createSpan();

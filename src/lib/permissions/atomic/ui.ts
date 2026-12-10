@@ -20,7 +20,6 @@ import "ses";
 import {
   createSafeDomain, type SafeContainerElement, type SafeDocument, type SafeDomain,
 } from "ark-of-atrahasis";
-import { getRealNode } from "ark-of-atrahasis/host";
 
 import {
   createAliasRoot, type ExtensionUI, scopedDocument,
@@ -39,12 +38,11 @@ function launcherDocument(elementId: string): SafeDocument {
   if (!element) throw new Error("Extension UI mount unavailable");
   const existing = launcherMounts.get(element);
 
-  if (existing && getRealNode(existing.domain, existing.root)?.isConnected &&
-    existing.root.getId() === elementId) return existing.gui;
+  if (existing && existing.gui.getElement(elementId) === existing.root) return existing.gui;
   const domain = existing?.domain ??
     createSafeDomain(element.ownerDocument, { "allowStylesheet": true });
   const mount = existing?.mount ?? domain.mount(element);
-  const root = createAliasRoot(mount, elementId);
+  const root = createAliasRoot(mount);
   const gui = scopedDocument(domain, mount, elementId, root, () => mount, () => mount);
 
   launcherMounts.set(element, { domain, mount, root, gui });

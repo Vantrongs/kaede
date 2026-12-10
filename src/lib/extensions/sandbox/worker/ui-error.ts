@@ -15,10 +15,11 @@ export function failUI(code: keyof typeof messages, operation: string): never {
 }
 
 export function workerErrorMessage(error: unknown): string {
-  if (isSafeDOMError(error)) return `${error.code} (${error.operation}): ${error.message}`;
   try {
+    if (isSafeDOMError(error)) return `${error.code} (${error.operation}): ${error.message}`;
+
     return String(error);
   } catch {
-    return "Plugin threw an unprintable value";
+    return "Unknown error";
   }
 }

@@ -11,7 +11,7 @@ export async function cspContract(mode: string, setting: string, origin: string)
   const permissions: PermissionType[] = ["ui::basic", "ui::interactivity"];
   const dynamic = setting.startsWith("dynamic");
   const authorized = setting === "get" || dynamic;
-  const browserAllowed = authorized && setting !== "dynamic-after";
+  const browserAllowed = setting === "get" || setting === "dynamic-before";
 
   if (setting === "get") permissions.push(get);
   if (setting === "post") permissions.push(`internet::http-post::${scope}` as PermissionType);
@@ -27,6 +27,7 @@ export async function cspContract(mode: string, setting: string, origin: string)
       throw Error("Ark accepted " + url);
     };
     return { async enable() {
+      ${setting === "dynamic-same-turn" ? "gui = open(); image = gui.createImage();" : ""}
       if (image) denied(image, ${JSON.stringify(scope)} + "/pixel.png");
       ${dynamic ? `await requestPermissions([${JSON.stringify(get)}]);` : ""}
       gui ??= open();
@@ -90,7 +91,7 @@ export async function cspContract(mode: string, setting: string, origin: string)
       }, () => {})]);
     }
 
-    return sources;
+    return policy;
   } finally {
     api.dispose();
   }

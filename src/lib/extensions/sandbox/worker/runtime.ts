@@ -133,6 +133,7 @@ channel.addEventListener("message", async ({ data }) => {
         ui.setInternetScopes(httpGetScopes(data.permissions));
         const scopedThis = Object.fromEntries(data.permissions.map(raw => [raw, capability(raw)]));
         const requestPermissions = async (input: string[]): Promise<unknown[]> => {
+          ui.flush();
           const grants = await request({ "kind": "permissions", input }) as Array<string | false>;
 
           return harden(grants.map(raw => raw && capability(raw)));

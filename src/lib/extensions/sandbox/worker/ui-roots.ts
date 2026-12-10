@@ -71,13 +71,23 @@ export class WorkerRoots {
     return root;
   }
 
-  getElement(alias: string, id: string): object | null {
+  getElement(root: State, id: string): object | null {
+    const alias = root.alias!;
     const mount = this.mounts.get(alias);
+
+    if (this.connected(root)) {
+      if (id === alias && root.values?.get("Id") === id) return root.wrapper;
+      if (root.parent !== mount) {
+        const child = findNode(root, id);
+
+        if (child) return child;
+      }
+    }
 
     return mount ? findNode(mount, id) : null;
   }
 
-  connected(node: State): boolean {
+  private connected(node: State): boolean {
     for (let parent = node.parent; parent; parent = parent.parent) {
       if (parent === this.frame) return true;
     }

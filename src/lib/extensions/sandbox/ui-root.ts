@@ -6,11 +6,11 @@ import { requireString } from "ark-of-atrahasis/validators";
 
 import { buildExtensionURLPolicy, frameCSP, httpGetScopes } from "./ui-policy.ts";
 
-export function createAliasRoot(mount: SafeDocument, alias: string): SafeContainerElement {
+export function createAliasRoot(mount: SafeDocument, alias?: string): SafeContainerElement {
   const root = mount.createDiv();
   const { appendChild } = mount;
 
-  root.setId(alias);
+  if (alias !== undefined) root.setId(alias);
   appendChild(root);
 
   return root;
@@ -21,6 +21,7 @@ type Mount = { "element": HTMLElement; "document": SafeDocument };
 export function scopedDocument(
   domain: SafeDomain, factories: SafeDocument, alias: string, root: SafeContainerElement,
   mount: () => SafeDocument, currentMount: () => SafeDocument | undefined,
+  mountElements?: WeakMap<Element, SafeDocument>,
 ): SafeDocument {
   return {
     ...factories,
@@ -39,11 +40,28 @@ export function scopedDocument(
     "dispose"     : () => currentMount()?.dispose(),
     getElement(id: string): SafeElement | null {
       requireString(id);
-      if (alias && alias === id && getRealNode(domain, root)?.isConnected && root.getId() === id) {
-        return root;
+      const realRoot = getRealNode(domain, root);
+
+      if (alias && alias === id && realRoot?.isConnected) {
+        const rootId = root.getId();
+
+        if (rootId === id || (!mountElements && rootId === "")) return root;
+      }
+      const mounted = currentMount();
+      const child = mounted?.getElement(id);
+
+      if (child || !id || !mountElements || !realRoot?.isConnected) return child ?? null;
+      for (let element = realRoot.parentElement; element; element = element.parentElement) {
+        const enclosing = mountElements.get(element);
+
+        if (!enclosing) continue;
+        if (enclosing === mounted) break;
+        const found = enclosing.getElement(id);
+
+        return found && realRoot.contains(getRealNode(domain, found)!) ? found : null;
       }
 
-      return currentMount()?.getElement(id) ?? null;
+      return null;
     },
   };
 }
@@ -54,6 +72,7 @@ export class ExtensionUI {
   private scopes    : string[] = [];
   private aliases = new Map<string, SafeContainerElement>;
   private mounts = new Map<string, Mount>;
+  private mountElements = new WeakMap<Element, SafeDocument>;
   private locations = new WeakMap<Node, string>;
   private factories?: SafeDocument;
   private observer? : MutationObserver;
@@ -93,6 +112,7 @@ export class ExtensionUI {
 
     if (mount?.element !== node || (node.isConnected && node.hasChildNodes())) return;
     mount.document.dispose();
+    this.mountElements.delete(mount.element);
     mount.element.remove();
     this.mounts.delete(alias!);
   }
@@ -191,6 +211,7 @@ export class ExtensionUI {
       const document = this.domain!.mount(element);
 
       this.locations.set(element, alias);
+      this.mountElements.set(element, document);
       this.mounts.set(alias, { element, document });
 
       return document;
@@ -216,12 +237,13 @@ export class ExtensionUI {
       this.aliases.set(alias, root);
     }
 
+    const mount = (): SafeDocument => this.mount(alias);
     const currentMount = (): SafeDocument | undefined => {
       this.frameDocument();
 
       return this.mounts.get(alias)?.document;
     };
 
-    return scopedDocument(domain, factories, alias, root, () => this.mount(alias), currentMount);
+    return scopedDocument(domain, factories, alias, root, mount, currentMount, this.mountElements);
   }
 }

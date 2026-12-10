@@ -16,8 +16,11 @@ export function launcherMountContract(): boolean {
     const first = open(fixture.id).getElement(fixture.id);
     const second = open(fixture.id).getElement(fixture.id);
 
-    if (!first || first !== second || fixture.firstElementChild?.id !== fixture.id) {
+    if (!first || first !== second) {
       throw new Error("Launcher capability lost its owned root on reopening");
+    }
+    if (document.querySelectorAll("#" + fixture.id).length !== 1) {
+      throw new Error("Launcher capability duplicated the mount ID");
     }
   } finally {
     fixture.remove();
