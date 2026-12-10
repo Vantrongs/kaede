@@ -17,16 +17,10 @@
   -->
 
 <script setup lang="ts">
-import { useIntervalFn } from "@vueuse/core";
-import { ref } from "vue";
-
+import { useUsagePolling } from "@/composables/use-usage-polling.ts";
 import DevelopmentMode from "@/lib/development-mode";
 
-const usage = ref<string>("...");
-
-useIntervalFn(async () => {
-  usage.value = await DevelopmentMode.getCpuUsage();
-}, 1000);
+const usage = useUsagePolling(DevelopmentMode.getCpuUsage, "...");
 </script>
 
 <template>

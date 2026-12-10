@@ -37,7 +37,12 @@ export function watchConfigSync(): () => void {
       globalStates.ui,
       globalStates.selected,
       globalStates.locale,
-      globalStates.logs,
+      globalStates.logs.filtering,
+      globalStates.logs.lineHeight,
+      globalStates.logs.partsShown,
+      globalStates.logs.partsSize,
+      globalStates.logs.mode,
+      globalStates.java,
       globalStates.minecraft,
       // Also watch extension-added config-related fields
       ...Object

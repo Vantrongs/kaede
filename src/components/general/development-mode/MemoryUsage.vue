@@ -17,19 +17,10 @@
   -->
 
 <script setup lang="ts">
-import { useIntervalFn } from "@vueuse/core";
-import { shallowRef } from "vue";
-
+import { useUsagePolling } from "@/composables/use-usage-polling.ts";
 import DevelopmentMode from "@/lib/development-mode";
 
-const memory = shallowRef<{ "used": string; "total": string }>({
-  "used" : "...",
-  "total": "...",
-});
-
-useIntervalFn(async () => {
-  memory.value = await DevelopmentMode.getMemoryUsage();
-}, 1000);
+const memory = useUsagePolling(DevelopmentMode.getMemoryUsage, { "used": "...", "total": "..." });
 </script>
 
 <template>

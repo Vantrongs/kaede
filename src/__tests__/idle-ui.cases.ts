@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, mock, spyOn, test } from "bun:test";
 import { nextTick, reactive, type Ref } from "vue";
 
 import type { LauncherStatusesType } from "@/types/launcher/launch/launch-status.type.ts";
 
 import {
   cleanupHarness, closeKey, documentState, type Element, instances, launchKey,
-  launchStatus, mount, noop, overrideGlobals, startKey, state,
+  launchStatus, mount, noop, overrideGlobals, renderTemplate, setElementText, setHidden,
+  startKey, state, translationsKey,
 } from "./idle-ui-harness.ts";
 
 afterEach(cleanupHarness);
@@ -39,28 +40,45 @@ test("video follows initial and changed visibility until unmount", async () => {
   );
   const add = spyOn(documentState, "addEventListener");
   const remove = spyOn(documentState, "removeEventListener");
-  const view = mount<{ "video": Ref<Element> }>(background, "video");
+  const render = await renderTemplate(import.meta.resolve(
+    "@/components/general/layout/GlobalBackground.vue",
+  ));
+
+  Object.assign(state.ui.background, { "isVideo": true, "image": "one.mp4", "key": "one" });
+  const view = mount<{ "video": Ref<Element> }>(background, render);
 
   await nextTick();
   const video = view.bindings.video.value;
 
+  expect(video.src).toBe("one.mp4");
   expect(video.pause).toHaveBeenCalledTimes(1);
-  documentState.hidden = false;
-  documentState.dispatchEvent(new Event("visibilitychange"));
+  setHidden(false);
   expect(video.play).toHaveBeenCalledTimes(1);
-  documentState.hidden = true;
-  documentState.dispatchEvent(new Event("visibilitychange"));
+  setHidden(true);
   expect(video.pause).toHaveBeenCalledTimes(2);
+  setHidden(false);
+  state.ui.background.key = "two";
+  await nextTick();
+  const replacement = view.bindings.video.value;
+
+  expect(replacement).not.toBe(video);
+  expect(video.pause).toHaveBeenCalledTimes(3);
+  expect(replacement.play).toHaveBeenCalledTimes(1);
+  state.ui.background.image = "two.mp4";
+  await nextTick();
+  expect(view.bindings.video.value).toBe(replacement);
+  expect(replacement.src).toBe("two.mp4");
+  expect(replacement.play).toHaveBeenCalledTimes(2);
   const listener = add.mock.calls.find(([name]) => name === "visibilitychange");
 
   expect(listener).toBeDefined();
   view.unmount();
+  expect(replacement.pause).toHaveBeenCalledTimes(2);
   expect(remove).toHaveBeenCalledWith(...listener!);
   add.mockRestore();
   remove.mockRestore();
-  documentState.hidden = false;
-  documentState.dispatchEvent(new Event("visibilitychange"));
-  expect(video.play).toHaveBeenCalledTimes(1);
+  setHidden(false);
+  expect(replacement.play).toHaveBeenCalledTimes(2);
 });
 
 test("Home accrues only the selected instance's active gameplay time", async () => {
@@ -69,38 +87,64 @@ test("Home accrues only the selected instance's active gameplay time", async () 
   mock.module("@/extendable/global-internals.ts", () => ({ "GlobalInternals": { "logs": {} } }));
   const { "default": launch } = await import("@/components/home/instance/Launch.vue");
   const launches = reactive<Record<string, LauncherStatusesType>>({});
-  const interval = spyOn(globalThis, "setInterval");
-  const clear = spyOn(globalThis, "clearInterval");
-  const now = spyOn(Date, "now").mockReturnValue(0);
 
+  jest.useFakeTimers({ "now": 0 });
   instances.first = { "playTime": 100 };
   instances.second = { "playTime": 10 };
   const view = mount(launch, "", [[launchKey, launches], [startKey, noop], [closeKey, noop]]);
 
-  expect(interval).not.toHaveBeenCalled();
+  expect(jest.getTimerCount()).toBe(0);
   launches.first = launchStatus("first");
   launches.second = launchStatus("second");
-  now.mockReturnValue(5000);
+  jest.advanceTimersByTime(5000);
   launches.first.launching = launches.second.launching = 2;
   await nextTick();
-  expect(interval.mock.calls[0][1]).toBe(1000);
-  now.mockReturnValue(6000);
-  interval.mock.calls[0][0]();
+  jest.advanceTimersByTime(1000);
   expect(instances.first.playTime).toBe(1100);
-  now.mockReturnValue(6500);
+  setHidden(true);
+  expect(jest.getTimerCount()).toBe(0);
+  jest.advanceTimersByTime(5300);
+  expect(instances.first.playTime).toBe(1100);
+  setHidden(false);
+  expect(instances.first.playTime).toBe(6400);
+  jest.advanceTimersByTime(1000);
+  expect(instances.first.playTime).toBe(7400);
+  setHidden(true);
+  jest.advanceTimersByTime(200);
   state.selected.currentInstance = "second";
   await nextTick();
-  expect(instances.first.playTime).toBe(1600);
-  expect(clear).toHaveBeenCalledWith(interval.mock.results[0].value);
-  now.mockReturnValue(7500);
+  expect(instances.first.playTime).toBe(7600);
+  expect(jest.getTimerCount()).toBe(0);
+  jest.advanceTimersByTime(2400);
   launches.second.launching = 0;
   await nextTick();
-  expect(instances.second.playTime).toBe(1010);
-  expect(clear).toHaveBeenCalledWith(interval.mock.results[1].value);
+  expect(instances.second.playTime).toBe(2410);
+  launches.second.launching = 2;
+  await nextTick();
+  jest.advanceTimersByTime(450);
   view.unmount();
-  now.mockRestore();
-  interval.mockRestore();
-  clear.mockRestore();
+  expect(instances.second.playTime).toBe(2860);
+  setHidden(false);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test("the playtime label updates the same element on each tick", async () => {
+  mock.module("@/components/general/base/MaterialRipple.vue", () => ({ "default": {} }));
+  const { "default": playtime } = await import("@/components/home/instance/CurrentPlaytime.vue");
+  const render = await renderTemplate(import.meta.resolve(
+    "@/components/home/instance/CurrentPlaytime.vue",
+  ));
+
+  instances.first = { "playTime": 1000 };
+  mount(playtime, render, [[translationsKey, {}]]);
+  const first = setElementText.mock.calls.find(([, text]) => text === "1.0 seconds");
+
+  expect(first).toBeDefined();
+  instances.first.playTime += 1000;
+  await nextTick();
+  const second = setElementText.mock.calls.find(([, text]) => text === "2.0 seconds");
+
+  expect(second?.[0]).toBe(first![0]);
 });
 
 test("FPS uses a sliding second, publishes 15 bars and cancels its pending frame", async () => {
@@ -130,10 +174,8 @@ test("FPS uses a sliding second, publishes 15 bars and cancels its pending frame
 
   pending!(0);
   pending!(10);
-  documentState.hidden = true;
-  documentState.dispatchEvent(new Event("visibilitychange"));
-  documentState.hidden = false;
-  documentState.dispatchEvent(new Event("visibilitychange"));
+  setHidden(true);
+  setHidden(false);
   pending!(510);
   expect(view.bindings.limits.value.peak).toBe("16.7");
   for (let now = 520; now <= 2250; now += 5) {
@@ -157,9 +199,6 @@ test("FPS uses a sliding second, publishes 15 bars and cancels its pending frame
 });
 
 test("the development overlay restores its dragged position on remount", async () => {
-  for (const name of ["CpuUsage", "MemoryUsage"]) {
-    mock.module(`@/components/general/development-mode/${name}.vue`, () => ({ "default": {} }));
-  }
   const vueuse = await import("@vueuse/core");
   const draggable = spyOn(vueuse, "useDraggable");
   const { "default": overlay } = await import(

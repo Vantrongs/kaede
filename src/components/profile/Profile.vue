@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useEventListener } from "@vueuse/core";
 import { inject, useTemplateRef } from "vue";
 
 import AccountRow from "@/components/profile/AccountRow.vue";
@@ -28,10 +29,19 @@ function startWalk(): void {
 }
 
 function stopWalk(): void {
-  viewer.value?.stopRenderLoop();
-  viewer.value?.stopAnimation();
-  viewer.value?.render();
+  if (viewer.value?.isPlaying) {
+    viewer.value.stopRenderLoop();
+    viewer.value.stopAnimation();
+    viewer.value.render();
+  }
 }
+
+useEventListener(document, "visibilitychange", () => {
+  if (document.hidden) {
+    stopWalk();
+  }
+});
+useEventListener(window, "blur", stopWalk);
 </script>
 
 <template>

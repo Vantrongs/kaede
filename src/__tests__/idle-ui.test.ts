@@ -11,6 +11,7 @@ test("idle UI lifecycle", () => {
     "--preload",
     path.resolve(import.meta.dir, "../../scripts/setup-tests.ts"),
     path.resolve(import.meta.dir, "idle-ui.cases.ts"),
+    path.resolve(import.meta.dir, "polling-and-config.cases.ts"),
     path.resolve(import.meta.dir, "skin-renderer.cases.ts"),
     path.resolve(import.meta.dir, "download-progress.cases.ts"),
   ]);

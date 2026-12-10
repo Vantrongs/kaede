@@ -80,19 +80,15 @@ function handleSwitch(): void {
       </span>
       <span
         id="__home-page__current-playtime-information-time"
-        class="relative block w-full whitespace-pre text-sm"
+        class="block w-full text-sm"
         :style="styles.textSecondary"
       >
-        {{ " " }}
-        <Transition name="fade-both-long">
-          <span
-            id="__home-page__current-playtime-information-time-text"
-            :key="playTime"
-            class="absolute left-0 w-full text-start text-nowrap"
-          >
-            {{ playTime }}
-          </span>
-        </Transition>
+        <span
+          id="__home-page__current-playtime-information-time-text"
+          class="block w-full text-start text-nowrap"
+        >
+          {{ playTime }}
+        </span>
       </span>
     </span>
     <MaterialRipple />

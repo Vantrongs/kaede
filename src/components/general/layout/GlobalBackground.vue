@@ -20,12 +20,6 @@ function syncPlayback(): void {
 }
 
 useEventListener(document, "visibilitychange", syncPlayback);
-watch(video, (current, previous) => {
-  previous?.pause();
-  if (current) {
-    syncPlayback();
-  }
-}, { "flush": "post" });
 
 const image = computed((): DeepNonNullable<GlobalStatesType["ui"]["background"]> => {
   const background = globalStates?.ui?.background;
@@ -38,6 +32,13 @@ const image = computed((): DeepNonNullable<GlobalStatesType["ui"]["background"]>
     "isVideo": background?.isVideo ?? false,
   };
 });
+
+watch([video, (): string => image.value.image], ([current], _, onCleanup) => {
+  if (current) {
+    onCleanup(() => current.pause());
+    syncPlayback();
+  }
+}, { "flush": "post" });
 </script>
 
 <template>
@@ -57,17 +58,19 @@ const image = computed((): DeepNonNullable<GlobalStatesType["ui"]["background"]>
       }"
     ></div>
     <Transition v-if="image.image !== ''" name="global-background">
-      <video
-        id="__router__background-video"
-        v-if="image.isVideo"
-        ref="video"
-        muted
-        loop
-        class="absolute left-0 h-full w-full bg-center object-cover -z-10"
-      >
-        <source :src="image.image" type="video/mp4">
-        Your browser does not support the video tag.
-      </video>
+      <template v-if="image.isVideo">
+        <video
+          id="__router__background-video"
+          :key="image.key"
+          :src="image.image"
+          ref="video"
+          muted
+          loop
+          class="absolute left-0 h-full w-full bg-center object-cover -z-10"
+        >
+          Your browser does not support the video tag.
+        </video>
+      </template>
       <Image
         v-else
         :key="image.key"

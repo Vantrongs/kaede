@@ -1,9 +1,9 @@
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { nextTick, reactive } from "vue";
 
 import {
-  asyncNoop, authKey,   cleanupHarness, mount, type Mounted, noop, overrideGlobals,
-  translationsKey,
+  asyncNoop, authKey, cleanupHarness, documentState, mount, type Mounted, noop, overrideGlobals,
+  setHidden, translationsKey,
 } from "./idle-ui-harness.ts";
 
 afterEach(cleanupHarness);
@@ -45,14 +45,23 @@ test("profile draws on demand and releases viewers created before or after teard
   const dispose = mock(noop);
   const zoomChange = mock(noop);
   const rotationChange = mock(noop);
+  let isPlaying = false;
   const gpu = {
-    "setRotation"     : mock(noop), "resetCamera"     : mock(noop), "setZoom"         : mock(noop),
-    render, "resize"          : mock(noop),
-    "startRenderLoop" : startLoop, "stopRenderLoop"  : stopLoop,
-    "setSkin"         : mock(asyncNoop), "setSlim"         : mock(noop),
+    "setRotation"    : mock(noop), "resetCamera"    : mock(noop), "setZoom"        : mock(noop),
+    render, "resize"         : mock(noop),
+    "startRenderLoop": startLoop, "stopRenderLoop" : stopLoop,
+    "setSkin"        : mock(asyncNoop), "setSlim"        : mock(noop),
     dispose,
-    "playAnimation"   : mock(noop), "stopAnimation"   : mock(noop),
-    "onZoomChange"    : zoomChange, "onRotationChange": rotationChange,
+    get "isPlaying"(): boolean {
+      return isPlaying;
+    },
+    "playAnimation": mock(() => {
+      isPlaying = true;
+    }),
+    "stopAnimation": mock(() => {
+      isPlaying = false;
+    }),
+    "onZoomChange": zoomChange, "onRotationChange": rotationChange,
   };
   let canvas!: HTMLCanvasElement;
   const create = mock(async (options: { "canvas": HTMLCanvasElement }) => {
@@ -82,6 +91,8 @@ test("profile draws on demand and releases viewers created before or after teard
       profile, "canvas", [[authKey, accounts], [translationsKey, {}]], "viewport",
     );
   }
+  const removeVisibility = spyOn(documentState, "removeEventListener");
+  const removeBlur = spyOn(window, "removeEventListener");
   const view = mountProfile();
 
   await Bun.sleep(0);
@@ -146,11 +157,23 @@ test("profile draws on demand and releases viewers created before or after teard
   expect(render).toHaveBeenCalledTimes(4);
   expect(startLoop).toHaveBeenCalledTimes(1);
   expect(gpu.playAnimation).toHaveBeenCalledWith("walk");
-  view.bindings.stopWalk();
+  setHidden(false);
+  expect(stopLoop).not.toHaveBeenCalled();
+  setHidden(true);
+  window.dispatchEvent(new Event("blur"));
+  expect(gpu.stopAnimation).toHaveBeenCalledTimes(1);
   expect(stopLoop).toHaveBeenCalledTimes(1);
   expect(gpu.render).toHaveBeenCalledTimes(5);
+  setHidden(false);
+  view.bindings.startWalk();
+  drawFrame();
+  window.dispatchEvent(new Event("blur"));
+  expect(stopLoop).toHaveBeenCalledTimes(2);
+  expect(gpu.stopAnimation).toHaveBeenCalledTimes(2);
   gpu.onZoomChange();
   view.unmount();
+  expect(removeBlur.mock.calls.map(([event]) => event)).toContain("blur");
+  expect(removeVisibility.mock.calls.map(([event]) => event)).toContain("visibilitychange");
   expect(frames.size).toBe(0);
   expect(dispose).toHaveBeenCalledTimes(1);
   const pending = Promise.withResolvers<typeof gpu>();
@@ -163,7 +186,7 @@ test("profile draws on demand and releases viewers created before or after teard
   pending.resolve(gpu);
   await nextTick();
   expect(dispose).toHaveBeenCalledTimes(2);
-  expect(startLoop).toHaveBeenCalledTimes(1);
+  expect(startLoop).toHaveBeenCalledTimes(2);
 });
 
 test("extension canvases preserve the native loop, callbacks and DPR sizing", async () => {
