@@ -98,6 +98,7 @@ export async function readLaunchMetadata<T>(
 
     return { "data": result.data as T, "bytes": result.bytes };
   } catch (error) {
+    if (options.signal?.aborted) return { "schemaFailure": false };
     const failure = error instanceof SyntaxError ? "FailedToParse"
       : (error instanceof ValidationError ? "FailedToValidate" : "FailedToFetch");
 

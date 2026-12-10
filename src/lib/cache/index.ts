@@ -67,6 +67,17 @@ Promise<Document> {
   return { data, bytes, "hash": { kind, sum } };
 }
 
+async function checkedPath(root: string, parts: Array<string>): Promise<string> {
+  let path = root;
+
+  for (const part of parts) {
+    path = join(path, part);
+    await rejectSymlink(path);
+  }
+
+  return path;
+}
+
 async function retrieve(options: RequestOptions, root: string, signal: AbortSignal):
 Promise<Document> {
   throwIfAborted(signal);
@@ -80,12 +91,7 @@ Promise<Document> {
   const diskPath = stored ? stored.diskPath ?? relativePath.toLowerCase() : relativePath;
   const parts = diskPath.split("/");
   const filename = parts.pop()!;
-  let directory = root;
-
-  for (const part of parts) {
-    directory = join(directory, part);
-    await rejectSymlink(directory);
-  }
+  const directory = await checkedPath(root, parts);
   const path = join(directory, filename);
   const entry = stored?.url === url ? stored : undefined;
   const expected = expectedHash ?? entry?.hash;
@@ -137,6 +143,7 @@ Promise<Document> {
       if (stale) return stale;
     }
     if (expectedHash && options.fallbackPath) {
+      throwIfAborted(signal);
       const installed = await read(options.fallbackPath);
 
       if (installed) return installed;
@@ -166,6 +173,11 @@ Promise<Document> {
 
     await index.update(diskPath, updated);
   } else {
+    if (relativePath !== diskPath) {
+      const requestedPath = await checkedPath(root, relativePath.split("/"));
+
+      if (await exists(requestedPath)) await remove(requestedPath);
+    }
     if (await exists(path)) await remove(path);
     await index.update(diskPath);
   }

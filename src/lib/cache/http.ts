@@ -20,6 +20,24 @@ type Reply = {
   "bytes"?      : Uint8Array<ArrayBuffer>;
 };
 
+async function readBody(response: Response, signal?: AbortSignal): Promise<ArrayBuffer> {
+  if (!signal) return response.arrayBuffer();
+  let abort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    abort = (): void => {
+      reject(abortReason(signal));
+      void response.body?.cancel().catch(() => {});
+    };
+  });
+
+  signal.addEventListener("abort", abort);
+  try {
+    return await Promise.race([aborted, response.arrayBuffer()]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 export async function requestDocument(url: string, headers?: Headers, signal?: AbortSignal):
 Promise<Reply> {
   throwIfAborted(signal);
@@ -28,11 +46,15 @@ Promise<Reply> {
 
   try {
     response = await fetch(url, { headers, signal });
+    if (signal?.aborted) {
+      void response.body?.cancel().catch(() => {});
+      throw abortReason(signal);
+    }
     const responseTime = Date.now();
 
     if (response.status === 304) return { response, requestTime, responseTime };
     if (response.ok) {
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = new Uint8Array(await readBody(response, signal));
 
       return { response, bytes, requestTime, responseTime };
     }

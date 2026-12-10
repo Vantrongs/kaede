@@ -222,19 +222,23 @@ test("competing URLs at one destination publish in request order", async () => {
   expect(c.files.get(c.path)).toEqual(second.bytes);
 });
 
-test("case variants refresh and evict one indexed file", async () => {
+test("case variants share one index entry and no-store evicts both files", async () => {
   using c = cache();
   const mixed = { ...c.request, "relativePath": "Package/Version.json" };
 
   for (const request of [mixed, c.request]) await cachedMetadata({ ...request, "ttl": 0 });
   expect(Object.keys(c.index().entries)).toEqual([options.relativePath]);
   expect([...c.files.keys()].sort()).toEqual([c.root + mixed.relativePath, c.root + "index.json"]);
+  c.files.set(c.path, encode(raw));
   c.fetch.mockResolvedValueOnce(new Response("42", { "headers": { "cache-control": "no-store" } }));
   const evicted = await cachedMetadata(c.request);
 
   expect(evicted.data).toBe(42);
   expect(c.index().entries).toEqual({});
   expect([...c.files.keys()]).toEqual([c.root + "index.json"]);
+  c.fetch.mockRejectedValueOnce(new Error("offline"));
+  await expect(cachedMetadata({ ...c.request, "allowUnindexedPatch": true }))
+    .rejects.toThrow("offline");
 });
 
 test("legacy index collisions use the last valid entry and its exact filename", async () => {

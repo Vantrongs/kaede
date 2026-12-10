@@ -1,9 +1,11 @@
 import { expect, mock, spyOn, test } from "bun:test";
 
 import { LaunchStatus } from "@/constants/launcher.ts";
+import { cache } from "@/lib/cache/cache-fixture.ts";
 import * as storage from "@/lib/cache/storage.ts";
 import FileManager from "@/lib/file-manager";
 import Hooks from "@/lib/hooks";
+import { log } from "@/lib/logging/log.ts";
 import Network from "@/lib/network";
 import type {
   PreLaunchInformationType,
@@ -168,6 +170,34 @@ test("a failed sibling cancels a client still verifying its jar", async () => {
     },
   ])).toBe(false);
   expect(network).not.toHaveBeenCalled();
+});
+
+test("a failed sibling keeps its status when asset metadata is pending", async () => {
+  using c = cache();
+  const assetIndex = { "id": "1", "url": c.request.url, "sha1": "0".repeat(40), "size": 28 };
+  const finalizedPatch = { assetIndex } as FinalizedPatchType;
+  const necessaries = {
+    "directories": { "base": c.request.baseDirectory, "assetIndexes": "indexes" }, "statuses": {},
+  } as PreLaunchInformationType;
+  const fetching = Promise.withResolvers<void>();
+
+  c.fetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+    init!.signal!.addEventListener("abort", () => reject(new Error("Request cancelled")));
+    fetching.resolve();
+  }));
+  using error = spyOn(log, "error");
+
+  expect(await settleDownloadStages(async () => true, [
+    (signal): Promise<boolean> => downloadAssets({ signal, finalizedPatch, necessaries }),
+    async (): Promise<boolean> => {
+      await fetching.promise;
+      necessaries.statuses.current = LaunchStatus.Libraries.FailedToValidate;
+
+      return false;
+    },
+  ])).toBe(false);
+  expect(necessaries.statuses.current).toBe(LaunchStatus.Libraries.FailedToValidate);
+  expect(error).not.toHaveBeenCalled();
 });
 
 test("invalid asset index sizes fail before reading or publishing", async () => {
