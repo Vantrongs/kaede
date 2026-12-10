@@ -21,12 +21,9 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { computed, type ShallowReactive, shallowReactive } from "vue";
 
 import { DefaultLocale, DefaultLocaleName } from "@/constants/application.ts";
-import Permissions from "@/constants/permissions.ts";
 import { GlobalObject } from "@/extendable/global-object.ts";
-import { supportsWorkerSandbox } from "@/lib/extensions/sandbox/worker/availability.ts";
-import General from "@/lib/general";
+import { supportsWorkerSandbox } from "@/lib/extensions/sandbox/worker/support.ts";
 import Launcher from "@/lib/launcher";
-import Modals from "@/lib/modals";
 import { extensionStates, trustedExtensionHashes } from "@/states/extension.ts";
 import { globalStates } from "@/states/global.ts";
 import { javaStates } from "@/states/java.ts";
@@ -34,93 +31,25 @@ import type { ExtensionType } from "@/types/extensions/extension.type.ts";
 import type { JavaInstallationType } from "@/types/launcher/java-installation.type.ts";
 import type { SettingsRowCollectionType } from "@/types/ui/settings-row.type.ts";
 
-const emptyPermissions = [
-  {
-    "icon"       : "__kaede-do-not-render",
-    "title"      : "None",
-    "description": "This extensions does not have any static permissions.",
-  },
-];
+async function toggleExtension(index: number, extension: ExtensionType): Promise<void> {
+  const entry = globalStates.extensions.list[index];
 
-const extensionHandler = {
-  "toggle": async (index: number, extension: ExtensionType): Promise<void> => {
-    const entry = globalStates.extensions.list[index];
+  if (globalStates.extensions.enabled) {
+    await GlobalObject.libs.Extensions.setExtensionEnabled(extension, !entry.enabled, entry);
+  } else {
+    entry.enabled = !entry.enabled;
+  }
+}
 
-    if (globalStates.extensions.enabled) {
-      await GlobalObject.libs.Extensions.setExtensionEnabled(extension, !entry.enabled, entry);
-    } else {
-      entry.enabled = !entry.enabled;
-    }
-  },
-  "communityUnrestricted": async (index: number, extension: ExtensionType): Promise<void> => {
-    const alreadyEnabled: boolean = globalStates.extensions.list[index].enabled;
-    const confirmed: boolean = alreadyEnabled || await Modals.confirm({
-      "title"      : "Enabling the plugin",
-      "description": `Do you really want to enable the '${extension.metadata.name}' plugin` +
-        ` (ID: '${extension.id}')? Only enable if you trust the author of this plugin.` +
-        " This plugin will be able to perform actions listed below" +
-        " and cause irreversible harm to your device.",
-      "icon": "i-lucide-circle-alert",
-      "rows": [
-        {
-          "icon"       : "__kaede-do-not-render",
-          "title"      : "Interact with your File System",
-          "description": "This includes but is not limited to: reading your Minecraft accounts," +
-            " deleting the system files, and changing the contents of any files.",
-        },
-        {
-          "icon"       : "__kaede-do-not-render",
-          "title"      : "Launch and install programs",
-          "description": "The plugin may run shell commands (e.g., 'rm -rf /')," +
-            " install harmful software, and open any program on your device.",
-        },
-        {
-          "icon"       : "__kaede-do-not-render",
-          "title"      : "Access the internet",
-          "description": "Any URL is accessible for this plugin, meaning it can send there" +
-            " important data from your device.",
-        },
-        {
-          "icon"       : "__kaede-do-not-render",
-          "title"      : "Other",
-          "description": "It can modify Kaede user interface so that a regular launch button will" +
-            " launch two programs (Minecraft and a malicious one) at the same time.",
-        },
-      ],
-    });
+async function toggleCommunityExtension(index: number, extension: ExtensionType): Promise<void> {
+  if (!globalStates.extensions.list[index].enabled) {
+    const { confirmEnable } = await import("@/lib/extensions/confirm-enable.ts");
 
-    if (!confirmed) {
-      return;
-    }
+    if (!await confirmEnable(extension)) return;
+  }
 
-    return extensionHandler.toggle(index, extension);
-  },
-  "communitySandboxed": async (index: number, extension: ExtensionType): Promise<void> => {
-    const alreadyEnabled: boolean = globalStates.extensions.list[index].enabled;
-    const mappedRows = (extension.metadata?.permissions ?? []).map(currentPermission => {
-      const displayData = Permissions.getPermissionDisplayData(currentPermission);
-
-      return {
-        "icon"       : displayData.icon,
-        "title"      : General.capitalize(displayData.label),
-        "description": `${displayData.description} (${displayData.permission})`,
-      };
-    });
-    const confirmed: boolean = alreadyEnabled || await Modals.confirm({
-      "title"      : "Enabling the plugin",
-      "description": `Do you really want to enable the '${extension.metadata.name}' plugin` +
-        ` (ID: '${extension.id}')? This plugin will be able to perform actions listed below.`,
-      "icon": "i-lucide-circle-alert",
-      "rows": mappedRows.length > 0 ? mappedRows : emptyPermissions,
-    });
-
-    if (!confirmed) {
-      return;
-    }
-
-    return extensionHandler.toggle(index, extension);
-  },
-} as const;
+  return toggleExtension(index, extension);
+}
 
 export const ExtensionsSettingsRows: SettingsRowCollectionType = [
   computed(() => ({
@@ -249,7 +178,7 @@ export const ExtensionsSettingsRows: SettingsRowCollectionType = [
           "image"   : metadata.logo,
           "title"   : `${status}${metadata.name}`,
           "subtitle": metadata?.description,
-          "onClick" : (): Promise<void> => extensionHandler.toggle(index, currentExtension),
+          "onClick" : (): Promise<void> => toggleExtension(index, currentExtension),
           "inner"   : {
             "kind" : "toggle",
             "value": globalStates.extensions.list[index].enabled,
@@ -296,7 +225,7 @@ export const ExtensionsSettingsRows: SettingsRowCollectionType = [
           "title"   : `${status}${metadata.name}`,
           "subtitle": metadata?.description,
           "onClick" : (): Promise<void> => (
-            extensionHandler.communitySandboxed(index, currentExtension)
+            toggleCommunityExtension(index, currentExtension)
           ),
           "inner": {
             "kind" : "toggle",
@@ -352,7 +281,7 @@ export const ExtensionsSettingsRows: SettingsRowCollectionType = [
             !globalStates.extensions.list[index].enabled
           ),
           "onClick": (): Promise<void> => (
-            extensionHandler.communityUnrestricted(index, currentExtension)
+            toggleCommunityExtension(index, currentExtension)
           ),
           "inner": {
             "kind" : "toggle",

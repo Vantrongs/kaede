@@ -18,6 +18,10 @@ test("Home static imports exclude optional pages, widgets and packages", async (
   }
 
   for (const module of [
+    "/lib/extensions/sandbox/worker/session.ts",
+    "/node_modules/ark-of-atrahasis/",
+    "/lib/extensions/confirm-enable.ts",
+    "/lib/modals/confirm.ts",
     "/Library.vue",
     "/Settings.vue",
     "/AddInstance.vue",

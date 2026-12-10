@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useIntervalFn } from "@vueuse/core";
+import { useEventListener, useIntervalFn } from "@vueuse/core";
 import { computed, inject, ref, watch } from "vue";
 
 import MaterialRipple from "@/components/general/base/MaterialRipple.vue";
@@ -29,13 +29,16 @@ const { pause, resume } = useIntervalFn(() => {
   "immediateCallback": true,
 });
 
-watch(runStart, startedAt => {
-  if (startedAt === undefined) {
+function syncTimer(): void {
+  if (document.hidden || runStart.value === undefined) {
     pause();
   } else {
     resume();
   }
-}, { "immediate": true });
+}
+
+useEventListener(document, "visibilitychange", syncTimer);
+watch(runStart, syncTimer, { "immediate": true });
 
 const playTime = computed((): string => {
   const elapsed = runStart.value === undefined ? 0 : Math.max(0, now.value - runStart.value);
@@ -105,15 +108,12 @@ function handleSwitch(): void {
         :style="styles.textSecondary"
       >
         {{ " " }}
-        <Transition name="fade-both-long">
-          <span
-            id="__home-page__current-playtime-information-time-text"
-            :key="playTime"
-            class="absolute left-0 w-full text-start text-nowrap"
-          >
-            {{ playTime }}
-          </span>
-        </Transition>
+        <span
+          id="__home-page__current-playtime-information-time-text"
+          class="absolute left-0 w-full whitespace-nowrap text-start"
+        >
+          {{ playTime }}
+        </span>
       </span>
     </span>
     <MaterialRipple />

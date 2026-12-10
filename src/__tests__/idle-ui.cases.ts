@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
-import { nextTick, type Ref } from "vue";
+import { nextTick, reactive, type Ref } from "vue";
 
 import {
   beginLaunch, finishLaunch, finishRun, launchCancelled, recordRun,
@@ -7,8 +7,8 @@ import {
 import type { MinecraftProcessType } from "@/types/launcher/launch/launch-response.type.ts";
 
 import { cleanupHarness, closeKey,
-  documentState, type Element, instances,   mount, noop, overrideGlobals, startKey, state,
-  translationsKey } from "./idle-ui-harness.ts";
+  documentState, type Element, instances,   mount, noop, overrideGlobals, render, startKey, state,
+  trackLayoutListeners, translationsKey } from "./idle-ui-harness.ts";
 
 afterEach(cleanupHarness);
 
@@ -138,7 +138,9 @@ test("confirmed Stop remembers cancellation after downloads have deregistered", 
 });
 
 test("Home accrues only the selected instance's active gameplay time", async () => {
-  mock.module("@/components/general/base/MaterialRipple.vue", () => ({ "default": {} }));
+  mock.module("@/components/general/base/MaterialRipple.vue", () => ({
+    "default": (): null => null,
+  }));
   const { "default": currentPlaytime } = await import(
     "@/components/home/instance/CurrentPlaytime.vue",
   );
@@ -148,7 +150,9 @@ test("Home accrues only the selected instance's active gameplay time", async () 
 
   instances.first = { "playTime": 100 };
   instances.second = { "playTime": 10 };
-  const view = mount<{ "playTime": Ref<string> }>(currentPlaytime, "", [[translationsKey, {}]]);
+  const view = render(currentPlaytime, {}, [[translationsKey, {}]]);
+  const id = "__home-page__current-playtime-information-time-text";
+  const label = view.root.findById(id)!;
 
   expect(interval).not.toHaveBeenCalled();
   recordRun("first", { "token": "A" } as MinecraftProcessType, 5000, true);
@@ -156,13 +160,52 @@ test("Home accrues only the selected instance's active gameplay time", async () 
   expect(interval.mock.calls[0][1]).toBe(1000);
   now.mockReturnValue(6000);
   interval.mock.calls[0][0]();
-  expect(view.bindings.playTime.value).toBe("1.1 seconds");
+  await nextTick();
+  expect(label.text.trim()).toBe("1.1 seconds");
+  documentState.hidden = true;
+  documentState.dispatchEvent(new Event("visibilitychange"));
+  expect(clear).toHaveBeenCalledWith(interval.mock.results[0].value);
+  now.mockReturnValue(12_000);
+  documentState.hidden = false;
+  documentState.dispatchEvent(new Event("visibilitychange"));
+  await nextTick();
+  expect(view.root.findById(id)).toBe(label);
+  expect(label.text.trim()).toBe("7.1 seconds");
+  expect(interval).toHaveBeenCalledTimes(2);
   state.selected.currentInstance = "second";
   await nextTick();
-  expect(clear).toHaveBeenCalledWith(interval.mock.results[0].value);
-  expect(view.bindings.playTime.value).toBe("0.0 seconds");
+  expect(clear).toHaveBeenCalledWith(interval.mock.results[1].value);
+  expect(label.text.trim()).toBe("0.0 seconds");
   finishRun("first", "A");
   view.unmount();
+});
+
+test("the context menu observes the viewport only while open", async () => {
+  const { "default": menu } = await import("@/components/general/layout/ContextMenu.vue");
+  const { listeners, observers } = trackLayoutListeners();
+  const properties = reactive({ "opened": false, "x": 20, "y": 40 });
+  const { root } = render(menu, properties);
+
+  await nextTick();
+  expect(observers.size).toBe(0);
+  expect(listeners("resize")).toBe(0);
+  expect(listeners("pointermove")).toBe(0);
+  expect(listeners("pointerup")).toBe(0);
+  properties.opened = true;
+  await nextTick();
+  const body = root.findById("__context_menu__wrapper")!;
+
+  expect(body.props.style).toEqual({ "left": "22px", "top": "42px" });
+  expect(observers.size).toBe(1);
+  expect(listeners("resize")).toBe(1);
+  properties.x = 512;
+  properties.y = 300;
+  await nextTick();
+  expect(body.props.style).toEqual({ "right": "2px", "bottom": "2px" });
+  properties.opened = false;
+  await nextTick();
+  expect(observers.size).toBe(0);
+  expect(listeners("resize")).toBe(0);
 });
 
 test("FPS uses a sliding second, publishes 15 bars and cancels its pending frame", async () => {

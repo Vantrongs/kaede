@@ -42,14 +42,23 @@ export function takeLaunchObserver(
 
   return observer;
 }
-const cancelled = new WeakSet<LauncherStatusesType>;
+// A null handler records cancellation even before there is a process to stop.
+const cancellations = new WeakMap<LauncherStatusesType, (() => void) | null>;
 
 export function cancelLaunch(statuses: LauncherStatusesType): void {
-  cancelled.add(statuses);
+  const close = cancellations.get(statuses);
+
+  cancellations.set(statuses, null);
+  close?.();
 }
 
 export function launchCancelled(statuses: LauncherStatusesType): boolean {
-  return cancelled.has(statuses);
+  return cancellations.get(statuses) === null;
+}
+
+export function onLaunchCancel(statuses: LauncherStatusesType, close: () => void): void {
+  if (launchCancelled(statuses)) close();
+  else cancellations.set(statuses, close);
 }
 
 export const Launches = reactive<Record<string, LauncherStatusesType>>({});
@@ -90,14 +99,22 @@ export function finishLaunch(id: string, statuses: LauncherStatusesType): void {
   const op = operations.get(id);
 
   if (!op || op.kind === "installing" || op.statuses !== statuses) return;
+  const cancelled = launchCancelled(statuses);
+
+  if (!cancelled) cancellations.delete(statuses);
   if (op.kind === "launching") {
-    if (op.exited || launchCancelled(statuses)) statuses.current = LaunchStatus.General.Aborted;
+    if (op.exited || cancelled) statuses.current = LaunchStatus.General.Aborted;
 
     statuses.launching = 0;
     operations.delete(id);
   } else {
     op.launchPending = false;
-    statuses.launching = 2;
+    if (op.kind === "running") statuses.launching = 2;
+    if (cancelled || op.kind === "stopping") {
+      statuses.current = LaunchStatus.General.Aborted;
+
+      return;
+    }
     if (statuses.current !== LaunchStatus.Errors.UnhandledError) {
       statuses.current = LaunchStatus.General.Success;
     }
@@ -171,6 +188,7 @@ export function stopRun(id: string, stop: (run: Run) => Promise<void>): Promise<
   const closed = Promise.resolve().then(() => stop(stopping))
     .finally(() => {
       if (operations.get(id) === stopping) {
+        if (!stopping.launchPending) run.statuses.launching = 2;
         operations.set(id, { ...run, "launchPending": stopping.launchPending });
       }
     });

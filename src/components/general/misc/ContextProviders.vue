@@ -34,7 +34,8 @@ import {
   commitPlaytime, excludedHelpers, missingRunHandlers, restoredRunTokens, startPlaytime,
 } from "@/states/instance.ts";
 import {
-  activeRun, beginLaunch, finishLaunch, launchCancelled, Launches as launches, operation, stopRun,
+  activeRun, beginLaunch, cancelLaunch, finishLaunch, Launches as launches,
+  onLaunchCancel, operation, stopRun,
 } from "@/states/instance-operation.ts";
 import type {
   ProcessHandlersType,
@@ -140,9 +141,7 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
     return log.error(__PRE_BUNDLED_FILENAME__, "No instance selected for launch");
   }
 
-  if (!await ensureHydrated()) {
-    return;
-  }
+  if (!await ensureHydrated()) return;
 
   const currentInstance = options?.overridden ?? Instances.findCurrent(instanceId);
 
@@ -163,8 +162,12 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
   };
   const select = (process: MinecraftProcessType, startedAt?: number): void => {
     adopt(instanceId, process, startedAt);
-    if (closedAt !== undefined) finishSelectedProcess(instanceId, process, closedAt);
-    else if (launchCancelled(statuses)) void closeInstance(instanceId);
+    if (closedAt !== undefined) return finishSelectedProcess(instanceId, process, closedAt);
+    onLaunchCancel(statuses, () => {
+      const run = activeRun(instanceId);
+
+      if (run?.kind === "running" && run.process === process) void closeInstance(instanceId);
+    });
   };
 
   try {
@@ -182,10 +185,7 @@ const launchInstance: LaunchContextType = async (instanceId, options) => {
         "versions"  : currentInstance.instance.patchVersions,
         account,
       },
-      instanceId,
-      statuses,
-      onClose,
-      onInput,
+      instanceId, statuses, onClose, onInput,
     });
 
     const op = operation(instanceId);
@@ -214,6 +214,7 @@ async function closeInstance(instanceId: string): Promise<void> {
     });
 
     if (result !== "continue" || activeRun(instanceId) !== run) return;
+    if (run.launchPending) cancelLaunch(run.statuses);
     try {
       await run.process.kill();
     } catch (error) {

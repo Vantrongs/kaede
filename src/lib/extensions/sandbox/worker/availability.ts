@@ -1,10 +1,5 @@
 import { WorkerSession } from "./session.ts";
-
-export function supportsWorkerSandbox(): boolean {
-  return typeof Worker === "function" && typeof WeakRef === "function" &&
-    typeof FinalizationRegistry === "function" && typeof queueMicrotask === "function" &&
-    typeof AbortController === "function";
-}
+import { supportsWorkerSandbox } from "./support.ts";
 
 export function createSandboxWorker(): Worker {
   return new Worker(new URL("runtime.ts", import.meta.url), { "type": "module" });
@@ -33,3 +28,5 @@ export async function canStartWorkerSandbox(): Promise<boolean> {
 
   return readiness;
 }
+
+export { supportsWorkerSandbox } from "./support.ts";

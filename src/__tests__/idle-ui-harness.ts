@@ -1,7 +1,9 @@
 import "../../scripts/setup-component-tests.ts";
 
+import { getEventListeners } from "node:events";
+
 import { mock } from "bun:test";
-import { createRenderer, h, reactive } from "vue";
+import { type Component, createRenderer, h, reactive } from "vue";
 
 import { LaunchStatus } from "@/constants/launcher.ts";
 import { createDownloadMap } from "@/lib/network/download-map.ts";
@@ -23,8 +25,9 @@ mock.module("@/constants/application.ts", () => ({
   "TranslationsContextKey"          : translationsKey, "CustomFontFamily"                : "test",
 }));
 const state = reactive({
-  "selected": { "currentInstance": "first", "account": 0 },
-  "ui"      : {
+  "contextMenuItems": [],
+  "selected"        : { "currentInstance": "first", "account": 0 },
+  "ui"              : {
     "background": { "blur": null as number | null },
     "widget"    : { "blur": null as number | null }, "text"      : { "font": null },
   },
@@ -47,6 +50,27 @@ mock.module("@/lib/errors", () => ({ "default": { "prettify": String } }));
 
 class Element extends EventTarget {
   parentElement?: Element;
+  get ownerDocument(): typeof documentState {
+    return documentState;
+  }
+
+  children: Array<Element> = [];
+  props   : Record<string, unknown> = {};
+  text = "";
+  classList = { "add": noop, "remove": noop };
+  getBoundingClientRect(): { "left": number; "top": number } {
+    return { "left": 0, "top": 0 };
+  }
+
+  findById(id: string): Element | undefined {
+    if (this.props.id === id) return this;
+    for (const child of this.children) {
+      const match = child.findById(id);
+
+      if (match) return match;
+    }
+  }
+
   play = mock(asyncNoop);
   pause = mock(noop);
 }
@@ -65,14 +89,39 @@ Object.assign(globalThis, {
   },
 });
 
-// Mount real setup functions with just their template ref, without a browser or WebGL device.
+function detach(child: Element): void {
+  const parent = child.parentElement;
+
+  if (parent) parent.children.splice(parent.children.indexOf(child), 1);
+  child.parentElement = undefined;
+}
+
 const renderer = createRenderer<Element, Element>({
   "createElement": () => (new Element), "createText"   : () => (new Element),
-  "createComment": () => (new Element), "insert"       : (child, parent) => {
+  "createComment": () => (new Element),
+  insert(child, parent, anchor) {
+    detach(child);
+    const index = anchor ? parent.children.indexOf(anchor) : parent.children.length;
+
+    parent.children.splice(index, 0, child);
     child.parentElement = parent;
-  }, "remove"        : () => {},
-  "patchProp"     : () => {}, "setText"       : () => {}, "setElementText": () => {},
-  "parentNode"    : () => null, "nextSibling"   : () => null,
+  },
+  "remove": detach,
+  patchProp(element, key, _, value) {
+    element.props[key] = value;
+  },
+  setText(element, text) {
+    element.text = text;
+  },
+  setElementText(element, text) {
+    element.text = text;
+  },
+  "parentNode" : element => element.parentElement ?? null,
+  "nextSibling": element => {
+    const siblings = element.parentElement?.children;
+
+    return siblings?.[siblings.indexOf(element) + 1] ?? null;
+  },
 });
 
 type Mounted<T> = { "bindings": T; "unmount": () => void };
@@ -88,6 +137,35 @@ function overrideGlobals(values: Record<string, unknown>): void {
     }
   }
   Object.assign(globalThis, values);
+}
+
+function trackLayoutListeners(): {
+  "events": EventTarget; "observers": Set<object>; "listeners": (type: string) => number;
+} {
+  const events = new EventTarget;
+  const observers = new Set<object>;
+
+  overrideGlobals({
+    "HTMLElement"          : Element, "innerWidth"           : 512, "innerHeight"          : 300,
+    "addEventListener"     : events.addEventListener.bind(events),
+    "removeEventListener"  : events.removeEventListener.bind(events),
+    "getComputedStyle"     : () => ({}),
+    "requestAnimationFrame": (frame: FrameRequestCallback) => frame(0),
+    "ResizeObserver"       : class {
+      observe(): void {
+        observers.add(this);
+      }
+
+      disconnect(): void {
+        observers.delete(this);
+      }
+    },
+  });
+
+  return {
+    observers, events,
+    "listeners": (type: string): number => getEventListeners(events, type).length,
+  };
 }
 
 function cleanupHarness(): void {
@@ -124,6 +202,15 @@ function mount<T>(
     },
   });
 
+  const { unmount } = renderApp(app, provides);
+
+  return { "bindings": bindings!, unmount };
+}
+
+type Rendered = { "root": Element; "unmount": () => void };
+function renderApp(
+  app: ReturnType<typeof renderer.createApp>, provides: Array<[symbol, unknown]>,
+): Rendered {
   for (const [key, value] of provides) {
     app.provide(key, value);
   }
@@ -133,9 +220,19 @@ function mount<T>(
     }
   }
   mounted.add(unmount);
-  app.mount((new Element));
+  const root = new Element;
 
-  return { "bindings": bindings!, unmount };
+  app.mount(root);
+
+  return { root, unmount };
+}
+
+function render(
+  component: Component, properties: object = {}, provides: Array<[symbol, unknown]> = [],
+): Rendered {
+  const app = renderer.createApp({ "render": () => h(component, { ...properties }) });
+
+  return renderApp(app, provides);
 }
 
 function launchStatus(instanceId: string): LauncherStatusesType {
@@ -154,7 +251,8 @@ const invoke = mock(async (command: string, arguments_?: unknown): Promise<unkno
 mock.module("@tauri-apps/api/core", () => ({ invoke, "Channel": class {} }));
 
 export {
-  authKey, translationsKey, launchKey, startKey, closeKey, instances, mount, state,
+  authKey, translationsKey, launchKey, startKey, closeKey, instances, mount, render, state,
   documentState, invoke, noop, asyncNoop, overrideGlobals, cleanupHarness, launchStatus,
+  trackLayoutListeners,
 };
 export type { Element, Mounted };

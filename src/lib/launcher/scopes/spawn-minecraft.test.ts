@@ -5,6 +5,7 @@ import { LaunchStatus } from "@/constants/launcher.ts";
 import Hooks from "@/lib/hooks";
 import Processes from "@/lib/processes";
 import { toProcessHandle } from "@/lib/processes/core.ts";
+import { cancelLaunch } from "@/states/instance-operation.ts";
 import type {
   PreLaunchInformationType,
 } from "@/types/launcher/meta/pre-launch-information.type.ts";
@@ -77,4 +78,32 @@ test.each([
   });
   expect(result.process).toBe(response?.process);
   expect(Object.keys(result)).toContain("process");
+});
+
+test.each(["spawn", "after hook"])("cancel during %s reaps an unowned child", async timing => {
+  const necessaries = {
+    "directories": { "instance": "game" }, "statuses": {},
+  } as PreLaunchInformationType;
+  const kill = mock(async () => {});
+
+  using mkdir = spyOn(fs, "mkdir").mockResolvedValue();
+  using spawn = spyOn(Processes, "spawnProcess").mockImplementation(async options => {
+    if (timing === "spawn") cancelLaunch(necessaries.statuses);
+
+    return { ...child, "kind": options.kind, "meta": options.meta, kill };
+  });
+  using after = spyOn(Hooks, "catchAsyncVoidHooks").mockImplementation(async () => {
+    cancelLaunch(necessaries.statuses);
+  });
+  const result = await spawnMinecraft({
+    "command"   : { "java": "java", "arguments": [] }, "instanceId": "game", necessaries,
+    "onClose"   : () => {}, "onInput"   : () => {},
+  });
+
+  expect(result).toStrictEqual({ "success": false, "process": undefined });
+  expect(necessaries.statuses.current).toBe(LaunchStatus.General.Aborted);
+  expect(kill).toHaveBeenCalledTimes(1);
+  expect(after).toHaveBeenCalledTimes(timing === "spawn" ? 0 : 1);
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(mkdir).toHaveBeenCalledTimes(1);
 });

@@ -27,19 +27,23 @@ import type { ConfigType } from "@/types/configs/config.type.ts";
 type PersistedConfig = ConfigType & Partial<Record<`config/${string}`, unknown>>;
 
 export function projectConfig(states: PersistedConfig): PersistedConfig {
+  const sourceLogs = states.logs as ConfigType["logs"] & Record<string, unknown>;
+  const logs: Record<string, unknown> = {
+    "__proto__": null, "show": false, "mode": "kaede-launcher",
+  };
+
+  for (const key of Object.keys(sourceLogs)) {
+    if (key !== "show" && key !== "mode") logs[key] = sourceLogs[key];
+  }
   const currentConfigStates: PersistedConfig = {
     "development": states.development,
     "extensions" : states.extensions,
     "ui"         : states.ui,
     "selected"   : states.selected,
     "locale"     : states.locale,
-    "logs"       : {
-      ...states.logs,
-      "show": false,
-      "mode": "kaede-launcher",
-    },
-    "java"     : states.java,
-    "minecraft": states.minecraft,
+    "logs"       : logs as ConfigType["logs"],
+    "java"       : states.java,
+    "minecraft"  : states.minecraft,
   };
 
   for (const key of Object.keys(states)) {

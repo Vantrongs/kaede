@@ -24,7 +24,7 @@ import { log } from "@/lib/logging/log.ts";
 import Processes from "@/lib/processes";
 import { addProcessExitListener, processLifetime } from "@/lib/processes/core.ts";
 import { observeMinecraftSpawn } from "@/lib/processes/spawn-process.ts";
-import { launchCancelled, takeLaunchObserver } from "@/states/instance-operation.ts";
+import { activeRun, launchCancelled, takeLaunchObserver } from "@/states/instance-operation.ts";
 import type { ProcessHandlersType } from "@/types/application/server-process.type.ts";
 import type {
   LaunchResponseType,
@@ -65,7 +65,11 @@ export async function spawnMinecraft({
 
   const { directories, statuses, logPrefix } = necessaries;
 
-  if (launchCancelled(statuses)) return { "success": false, "process": undefined };
+  if (launchCancelled(statuses)) {
+    statuses.current = LaunchStatus.General.Aborted;
+
+    return { "success": false, "process": undefined };
+  }
 
   log.debug(
     logPrefix,
@@ -144,6 +148,16 @@ export async function spawnMinecraft({
     });
   }
 
+  const run = activeRun(instanceId);
+  const stopping = run?.kind === "stopping" && run.process === child;
+
+  if (launchCancelled(statuses) || stopping) {
+    statuses.current = LaunchStatus.General.Aborted;
+    // The provider closes its selected child through the kill hooks.
+    if (!observe && !exited && !stopping) await process.kill();
+
+    return { "success": false, "process": undefined };
+  }
   if (exited) {
     statuses.current = LaunchStatus.Errors.UnhandledError;
 
