@@ -17,6 +17,7 @@
  */
 
 import FileStructure from "@/constants/file-structure.ts";
+import { markLoadedConfig } from "@/lib/configs/config-state.ts";
 import { regenerateConfigFile } from "@/lib/configs/scopes/regenerate-config-file.ts";
 import FileManager from "@/lib/file-manager";
 import Hooks from "@/lib/hooks";
@@ -40,22 +41,30 @@ export async function getMain(properties?: Partial<{
     });
 
   if (hooksResult !== "continue" && hooksResult !== undefined) {
-    return hooksResult;
+    // A hook can return an object tagged by an earlier disk load.
+    return { ...hooksResult };
   }
 
+  const config = await readConfig(parsedFile, () => regenerate({
+    baseDirectory, configFileDirectory,
+  }));
+
+  return markLoadedConfig(config, baseDirectory);
+}
+
+async function readConfig(
+  parsedFile: ParsedFile | undefined, regenerate: () => Promise<ConfigType>,
+): Promise<ConfigType> {
   if (parsedFile?.status === "corrupt") {
-    return regenerate({
-      baseDirectory,
-      configFileDirectory,
-    });
+    return regenerate();
   }
 
   const parsedConfig: unknown = parsedFile?.status === "loaded"
     ? parsedFile.data
-    : await regenerate({ baseDirectory, configFileDirectory });
+    : await regenerate();
 
   if (typeof parsedConfig !== "object" || parsedConfig === null || Array.isArray(parsedConfig)) {
-    return regenerate({ baseDirectory, configFileDirectory });
+    return regenerate();
   }
 
   const configId: string =
@@ -75,10 +84,7 @@ export async function getMain(properties?: Partial<{
   });
 
   if (config === false) {
-    return regenerate({
-      baseDirectory,
-      configFileDirectory,
-    });
+    return regenerate();
   }
 
   const result = await Hooks.catchAsyncResponseHooks<ConfigType>({

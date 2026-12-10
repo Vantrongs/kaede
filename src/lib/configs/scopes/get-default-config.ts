@@ -12,7 +12,8 @@ export async function getDefaultConfig(): Promise<ConfigType> {
     });
 
   if (hooksResult !== "continue" && hooksResult !== undefined) {
-    return hooksResult;
+    // A hook can return an object tagged by an earlier disk load.
+    return { ...hooksResult };
   }
 
   return {

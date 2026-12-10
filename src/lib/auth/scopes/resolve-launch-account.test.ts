@@ -57,9 +57,16 @@ test("concurrent refreshes preserve both updates and recover from a failed write
   const failure = new Error("write failed");
 
   write.mockRejectedValueOnce(failure);
-  await expect(resolveAccountAtIndex(original, 0)).rejects.toMatchObject({
+  const rejected = resolveAccountAtIndex(original, 0);
+
+  await expect(rejected).rejects.toMatchObject({
     "message": expect.stringContaining(failure.message),
     "cause"  : failure,
+  });
+  await rejected.catch((error: unknown) => {
+    expect(Object.getOwnPropertyDescriptor(error, "cause")).toEqual({
+      "value": failure, "enumerable": false, "configurable": true, "writable": true,
+    });
   });
   expect(logged).not.toHaveBeenCalled();
   write.mockRejectedValueOnce(failure);

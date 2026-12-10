@@ -25,6 +25,8 @@ import {
 } from "@/constants/application.ts";
 import { Routes, SidebarRouteGroupItems } from "@/constants/routes.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
+import { bindConfigState } from "@/lib/configs/config-state.ts";
+import FileManager from "@/lib/file-manager";
 import Router from "@/lib/router";
 import type { GlobalStatesType } from "@/types/application/global-states.type.ts";
 import type { ConfigType } from "@/types/configs/config.type.ts";
@@ -44,7 +46,8 @@ export function declareGlobalStates(): void {
    * Since global states are deeply reactive,
    * we should copy the original config object to avoid its changes
    */
-  const configFile: ConfigType = structuredClone(GlobalInternals.initialConfig);
+  const initial = GlobalInternals.initialConfig;
+  const configFile: ConfigType = structuredClone(initial);
   const customSettings = DefaultGlobalStatesPagesStates["add-instance"].customSettings;
 
   globalStates = reactive<GlobalStatesType>({
@@ -77,4 +80,7 @@ export function declareGlobalStates(): void {
       },
     ]),
   });
+  const directory = FileManager.getBaseDirectory();
+
+  bindConfigState(globalStates, initial, directory);
 }

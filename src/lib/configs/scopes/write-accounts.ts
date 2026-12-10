@@ -89,7 +89,12 @@ export function updateAccounts(
     } catch (error) {
       const message = typeof error === "string" ? error : Errors.extract(error).message;
 
-      throw new Error(`Failed to save the updated accounts: ${message}`, { "cause": error });
+      const wrapped = new Error(`Failed to save the updated accounts: ${message}`);
+
+      Object.defineProperty(wrapped, "cause", {
+        "value": error, "writable": true, "enumerable": false, "configurable": true,
+      });
+      throw wrapped;
     }
 
     return next;

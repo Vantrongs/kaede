@@ -36,21 +36,71 @@ struct ActiveLog {
     bytes: u64,
     #[cfg(unix)]
     identity: Option<(u64, u64)>,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    identity: Option<(u32, u32, u32)>,
+    #[cfg(not(any(unix, windows)))]
     identity: Option<std::time::SystemTime>,
 }
 
 impl ActiveLog {
-    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+    #[cfg(not(windows))]
+    fn read(path: &Path) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        Self {
+        let meta = path.metadata()?;
+        Ok(Self {
             bytes: meta.len(),
             #[cfg(unix)]
             identity: Some((meta.dev(), meta.ino())),
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             identity: meta.created().ok(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn read(path: &Path) -> io::Result<Self> {
+        use std::os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, RawHandle},
+        };
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation_time: [u32; 2],
+            last_access_time: [u32; 2],
+            last_write_time: [u32; 2],
+            volume_serial: u32,
+            size_high: u32,
+            size_low: u32,
+            links: u32,
+            index_high: u32,
+            index_low: u32,
         }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                handle: RawHandle,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x7;
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ_WRITE_DELETE)
+            .open(path)?;
+        let mut info = ByHandleFileInformation::default();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            bytes: (u64::from(info.size_high) << 32) | u64::from(info.size_low),
+            identity: Some((info.volume_serial, info.index_high, info.index_low)),
+        })
     }
 }
 
@@ -958,7 +1008,7 @@ fn dated_archive(name: &str) -> bool {
 impl LogTail {
     pub(crate) fn seed_active_size(&self) -> io::Result<()> {
         let mut active = self.active_log.lock().unwrap_or_else(|e| e.into_inner());
-        *active = ActiveLog::from_metadata(&self.path.metadata()?);
+        *active = ActiveLog::read(&self.path)?;
         Ok(())
     }
 
@@ -969,9 +1019,8 @@ impl LogTail {
         let next = active.bytes.saturating_add(count);
         let crosses_limit = active.bytes != 0 && next > limit;
         // The plugin flushes before dispatch returns. A shorter file also catches external rotation.
-        let rotated = match self.path.metadata() {
-            Ok(meta) => {
-                let current = ActiveLog::from_metadata(&meta);
+        let rotated = match ActiveLog::read(&self.path) {
+            Ok(current) => {
                 let rotated = active
                     .identity
                     .zip(current.identity)
@@ -1075,10 +1124,12 @@ mod retention_tests {
     }
 
     #[tokio::test]
-    async fn external_rotation_below_the_limit_still_trims_archives() {
+    async fn larger_replacement_below_the_limit_still_trims_archives() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("latest.log");
-        std::fs::write(&path, [0; 8]).unwrap();
+        std::fs::write(&path, b"a\n").unwrap();
+        #[cfg(windows)]
+        let created = path.metadata().unwrap().created().unwrap();
         let tail = Arc::new(LogTail::new(path.clone()));
         tail.seed_active_size().unwrap();
         for n in 0..ARCHIVES {
@@ -1086,7 +1137,19 @@ mod retention_tests {
         }
         tail.trim_archives().unwrap();
         std::fs::rename(&path, dir.path().join("latest_2026-01-01_00-00-00.log")).unwrap();
-        tail.write_record(2, 100, || std::fs::write(&path, "a\n").unwrap());
+        tail.write_record(3, 100, || {
+            std::fs::write(&path, b"bc\n").unwrap();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTimesExt;
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_created(created))
+                    .unwrap();
+            }
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while std::fs::read_dir(dir.path()).unwrap().count() > ARCHIVES + 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;

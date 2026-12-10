@@ -17,7 +17,7 @@
  */
 
 import FileStructure from "@/constants/file-structure.ts";
-import { GlobalInternals } from "@/extendable/global-internals.ts";
+import { getConfigBaseline } from "@/lib/configs/config-state.ts";
 import FileManager from "@/lib/file-manager";
 import { publishText } from "@/lib/file-manager/publish-text.ts";
 import { globalStates } from "@/states/global.ts";
@@ -60,55 +60,54 @@ export function projectConfig(states: PersistedConfig): PersistedConfig {
 
 export function createStateSync<T extends object>(
   file: string,
-  initial: () => T,
+  getBaseline: (state: T, directory: string) => T | undefined,
   current: () => T,
   project: (state: T) => object = state => state,
-  blocked?: () => boolean,
 ) {
-  let lastWritten: string | null | undefined;
+  let lastState: T | undefined;
+  let lastPath: string | undefined;
+  let lastWritten: string | null = null;
   let queued = Promise.resolve();
 
-  async function write(): Promise<void> {
-    if (blocked?.()) return;
-    if (lastWritten === undefined) {
-      lastWritten = JSON.stringify(project(initial()), null, 2);
+  async function write(state: T, directory: string): Promise<void> {
+    const baseline = getBaseline(state, directory);
+
+    if (!baseline) return;
+    const path = FileManager.join(directory, file);
+
+    try {
+      if (state !== lastState || path !== lastPath) {
+        lastState = state;
+        lastPath = path;
+        lastWritten = JSON.stringify(project(baseline), null, 2);
+      }
+      const contents = JSON.stringify(project(state), null, 2);
+
+      if (contents === lastWritten) return;
+      await publishText(path, contents);
+      lastWritten = contents;
+    } catch (error) {
+      if (lastState === state && lastPath === path) lastWritten = null;
+      throw error;
     }
-    const contents = JSON.stringify(project(current()), null, 2);
-
-    if (contents === lastWritten) {
-      return;
-    }
-
-    const path = FileManager.join(FileManager.getBaseDirectory(), file);
-
-    await publishText(path, contents);
-    lastWritten = contents;
   }
 
   return (): Promise<void> => {
-    if (blocked?.()) return Promise.resolve();
-    const result = queued.then(write);
+    const state = current();
+    const directory = FileManager.getBaseDirectory();
 
-    queued = result.catch(() => {
-      lastWritten = null;
-    });
+    if (!state || !getBaseline(state, directory)) return Promise.resolve();
+    const result = queued.then(() => write(state, directory));
+
+    queued = result.catch(() => {});
 
     return result;
   };
 }
 
-let configStoreBlocked = false;
-
-export function setConfigStoreBlocked(
-  blocked: boolean, directory = FileManager.getBaseDirectory(),
-): void {
-  if (directory === FileManager.getBaseDirectory()) configStoreBlocked = blocked;
-}
-
 export const sync = createStateSync(
   FileStructure.Files.Config,
-  () => GlobalInternals.initialConfig,
+  getConfigBaseline,
   () => globalStates,
   projectConfig,
-  () => configStoreBlocked,
 );

@@ -4,6 +4,7 @@ import { reactive, watch } from "vue";
 
 import { Routes } from "@/constants/routes.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
+import { GlobalObject } from "@/extendable/global-object.ts";
 import Configs from "@/lib/configs";
 import Router from "@/lib/router";
 import { declareGlobalStates, globalStates } from "@/states/global.ts";
@@ -55,48 +56,149 @@ test("only persisted log settings trigger config synchronization", async () => {
   }
 });
 
-test("sync preserves unreadable config until a successful read", () => withTestWindow(async () => {
-  const original = GlobalInternals.initialConfig;
-  let stored = "{unreadable";
-  const writes: Array<string> = [];
+function withProfiles(
+  run: (files: Map<string, string>, writes: Array<string>) => Promise<void>,
+): Promise<void> {
+  return withTestWindow(async () => {
+    const { initialConfig, baseDirectory, joinDelimiter } = GlobalInternals;
+    const files = new Map([["A/config.json", "locked"]]);
+    const writes: Array<string> = [];
 
-  mockIPC((command, arguments_) => {
-    if (command === "plugin:fs|read_file") throw new Error("locked");
-    if (command === "plugin:fs|exists") return true;
-    if (command === "publish_text") {
-      stored = (arguments_ as { "contents": string }).contents;
-      writes.push(stored);
+    mockIPC((command, arguments_) => {
+      const { path, contents } = arguments_ as { "path": string; "contents": string };
 
-      return;
+      if (command === "plugin:fs|exists") return files.has(path);
+      if (command === "plugin:fs|read_file") {
+        const bytes = files.get(path);
+
+        if (bytes === undefined || bytes === "locked") throw new Error("Cannot read " + path);
+
+        return (new TextEncoder).encode(bytes);
+      }
+      if (command === "publish_text") {
+        writes.push(path);
+        files.set(path, contents);
+
+        return;
+      }
+      throw new Error(command);
+    });
+    using route = spyOn(Router, "getInitialPage").mockReturnValue(Routes.Home);
+
+    try {
+      GlobalInternals.baseDirectory = "A";
+      GlobalInternals.joinDelimiter = "/";
+      GlobalInternals.initialConfig = await Configs.getSafe();
+      declareGlobalStates();
+      expect(route).toHaveBeenCalled();
+      await run(files, writes);
+    } finally {
+      Object.assign(GlobalInternals, { initialConfig, baseDirectory, joinDelimiter });
     }
-    throw new Error(command);
   });
-  using route = spyOn(Router, "getInitialPage").mockReturnValue(Routes.Home);
+}
 
-  try {
-    GlobalInternals.initialConfig = await Configs.getSafe();
-    declareGlobalStates();
-    expect(route).toHaveBeenCalled();
-    globalStates.locale = "fr";
-    await Configs.sync();
-    expect(stored).toBe("{unreadable");
-    expect(writes).toHaveLength(0);
+test("recovery requires installing the config", () => withProfiles(async (files, writes) => {
+  globalStates.locale = "fr";
+  await Configs.sync();
+  expect(writes).toEqual([]);
+  expect(files.get("A/config.json")).toBe("locked");
 
-    const parsedFile = { "status": "loaded" as const, "data": GlobalInternals.initialConfig };
+  const saved = await getDefaultConfig();
 
-    Object.assign(globalStates.logs, { "extensionSetting": "custom" });
-    await Configs.get({ parsedFile });
-    await Configs.sync();
-    expect(writes).toHaveLength(0);
-    await Configs.getSafe({ "baseDirectory": "another-profile", parsedFile });
-    await Configs.sync();
-    expect(writes).toHaveLength(0);
-    await Configs.getSafe({ parsedFile });
-    await Configs.sync();
-    expect(writes).toHaveLength(1);
-    expect(JSON.parse(stored).logs.extensionSetting).toBe("custom");
-    expect(JSON.parse(stored).locale).toBe("fr");
-  } finally {
-    GlobalInternals.initialConfig = original;
-  }
+  saved.minecraft.windowWidth = 1600;
+  const original = JSON.stringify(saved);
+
+  files.set("A/config.json", original);
+  await Configs.get();
+  await Configs.sync();
+  await Configs.getSafe();
+  await Configs.sync();
+  expect(writes).toEqual([]);
+  expect(files.get("A/config.json")).toBe(original);
+
+  GlobalInternals.initialConfig = await Configs.getSafe();
+  declareGlobalStates();
+  GlobalInternals.initialConfig = await getDefaultConfig();
+  await Configs.sync();
+  expect(writes).toEqual([]);
+
+  globalStates.locale = "fr";
+  await Configs.sync();
+  await Configs.sync();
+  expect(writes).toEqual(["A/config.json"]);
+  expect(JSON.parse(files.get("A/config.json")!)).toMatchObject({
+    "minecraft": { "windowWidth": 1600 }, "locale": "fr",
+  });
+}));
+
+for (const name of ["onConfigFileGet", "onDefaultConfigGet"] as const) {
+  test(name + " cannot reuse write permission", () => withProfiles(async (files, writes) => {
+    files.set("A/config.json", JSON.stringify(await getDefaultConfig()));
+    const supplied = await Configs.get();
+
+    files.set("A/config.json", "locked");
+    const hooks = GlobalObject.hooks[name].before;
+
+    hooks.push(async () => ({ "status": "stop", "response": supplied }));
+    try {
+      GlobalInternals.initialConfig = await Configs.getSafe();
+      declareGlobalStates();
+      globalStates.locale = "fr";
+      await Configs.sync();
+      expect(writes).toEqual([]);
+      expect(files.get("A/config.json")).toBe("locked");
+    } finally {
+      hooks.pop();
+    }
+  }));
+}
+
+test("queued writes keep their profile", () => withProfiles(async (files, writes) => {
+  const fallback = GlobalInternals.initialConfig;
+
+  globalStates.locale = "fr";
+  await Configs.sync();
+
+  GlobalInternals.baseDirectory = "B";
+  files.set("B/config.json", JSON.stringify({
+    ...await getDefaultConfig(), "config/example": "profile B",
+  }));
+  const loading = Configs.get();
+
+  GlobalInternals.baseDirectory = "A";
+  GlobalInternals.initialConfig = await loading;
+  declareGlobalStates();
+  globalStates.locale = "ja";
+  await Configs.sync();
+  expect(writes).toEqual([]);
+
+  GlobalInternals.baseDirectory = "B";
+  declareGlobalStates();
+  await Configs.sync();
+  expect(writes).toEqual([]);
+
+  globalStates.locale = "de";
+  await Configs.sync();
+  expect(writes).toEqual(["B/config.json"]);
+  expect(JSON.parse(files.get("B/config.json")!)).toMatchObject({
+    "config/example": "profile B", "locale": "de",
+  });
+
+  globalStates.locale = "fr";
+  const pending = Configs.sync();
+
+  GlobalInternals.baseDirectory = "A";
+  const unbound = Configs.sync();
+
+  GlobalInternals.initialConfig = fallback;
+  declareGlobalStates();
+  await Promise.all([pending, unbound]);
+  globalStates.locale = "ja";
+  await Configs.sync();
+  expect(writes).toEqual(["B/config.json", "B/config.json"]);
+  expect(JSON.parse(files.get("B/config.json")!)).toMatchObject({
+    "config/example": "profile B", "locale": "fr",
+  });
+  expect(files.get("A/config.json")).toBe("locked");
 }));
