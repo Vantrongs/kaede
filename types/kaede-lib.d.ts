@@ -146,6 +146,7 @@ declare const AccountSchema: Type.TObject<{
 	}>;
 }>;
 export type AccountType = Static<typeof AccountSchema>;
+export type WrappedAccountsType = ShallowRef<Array<AccountType>, Array<AccountType>>;
 declare function useSkinRenderer({ render, account, }: {
 	"render": "3d" | "2d-head";
 	"account"?: ComputedRef<AccountType | undefined>;
@@ -287,7 +288,11 @@ export type SignInResultType = {
 };
 export type EnsureFreshResultType = {
 	"account": AccountType;
-	"status": "fresh" | "refreshed" | "failed";
+	"status": "fresh" | "failed";
+} | {
+	"account": AccountType;
+	"status": "refreshed";
+	"accounts"?: Array<AccountType>;
 };
 export type LaunchAuthType = {
 	"username": string;
@@ -1093,7 +1098,7 @@ declare function buildLaunchAuth(account: AccountType): LaunchAuthType;
 declare function ensureFreshAccount(account: AccountType, forceRefresh?: boolean): Promise<EnsureFreshResultType>;
 declare function resolveLaunchAccount(accounts: Array<AccountType>): Promise<{
 	"auth": LaunchAuthType;
-	"accounts": Array<AccountType>;
+	"accounts"?: Array<AccountType>;
 } | undefined>;
 declare function signInWithMicrosoft({ onStatus, }?: {
 	"onStatus"?: (status: SignInStatusType) => void;

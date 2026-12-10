@@ -26,6 +26,7 @@ import FileStructure from "@/constants/file-structure.ts";
 import { ActionRegistry } from "@/extendable/action-registry.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Auth from "@/lib/auth";
+import { publishRefreshedAccount } from "@/lib/auth/scopes/publish-refreshed-account.ts";
 import Configs from "@/lib/configs";
 import Errors from "@/lib/errors";
 import FileManager from "@/lib/file-manager";
@@ -52,24 +53,14 @@ export function declareActionRegistry(): void {
         return handlers.error("Failed to refresh the account");
       }
 
-      if (result.status === "fresh") {
-        return handlers.success();
+      if (result.status === "refreshed") {
+        if (!accounts) {
+          return handlers.error("Missing accounts to update after refresh");
+        }
+        if (!result.accounts || !publishRefreshedAccount(accounts, result.account)) {
+          return handlers.error("The account was removed while refreshing");
+        }
       }
-
-      if (!accounts?.value) {
-        return handlers
-          .error("Failed to update stored accounts as received 'accounts' is undefined");
-      }
-
-      accounts.value = accounts.value.map(current => (
-        current.profile.uuid === account.profile.uuid
-          ? result.account
-          : current
-      ));
-
-      await Configs.writeAccounts({
-        "accounts": accounts.value,
-      });
 
       handlers.success();
     },
@@ -100,13 +91,9 @@ export function declareActionRegistry(): void {
         return handlers.reset();
       }
 
-      accounts.value = accounts.value.filter(({ profile }) => (
+      accounts.value = await Configs.updateAccounts(current => current.filter(({ profile }) => (
         profile.uuid !== account.profile.uuid
-      ));
-
-      await Configs.writeAccounts({
-        "accounts": accounts.value,
-      });
+      )));
 
       handlers.success();
     },

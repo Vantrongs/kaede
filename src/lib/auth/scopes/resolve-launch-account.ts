@@ -20,7 +20,6 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 
 import { buildLaunchAuth } from "@/lib/auth/scopes/build-launch-auth.ts";
 import { ensureFreshAccount } from "@/lib/auth/scopes/ensure-fresh-account.ts";
-import Configs from "@/lib/configs";
 import { log } from "@/lib/logging/log.ts";
 import { globalStates } from "@/states/global.ts";
 import type { LaunchAuthType } from "@/types/auth/microsoft-auth.type.ts";
@@ -29,13 +28,13 @@ import type { AccountType } from "@/types/configs/account.type.ts";
 /**
  * Returning undefined means no instance will be launched
  *
- * @param accounts - an array of accounts to resolve the account from
+ * @param accounts - accounts available for this launch
  */
 export async function resolveLaunchAccount(
   accounts: Array<AccountType>,
 ): Promise<{
-  "auth"    : LaunchAuthType;
-  "accounts": Array<AccountType>;
+  "auth"     : LaunchAuthType;
+  "accounts"?: Array<AccountType>;
 } | undefined> {
   return resolveAccountAtIndex(accounts, globalStates.selected.account);
 }
@@ -55,9 +54,9 @@ export async function resolveAccountAtIndex(
     return undefined;
   }
 
-  const { account, status } = await ensureFreshAccount(activeAccount);
+  const result = await ensureFreshAccount(activeAccount);
 
-  if (status === "failed") {
+  if (result.status === "failed") {
     const toContinue: boolean = await confirm(
       "An error happened while refreshing a token for the selected account." +
       "\n" +
@@ -70,34 +69,13 @@ export async function resolveAccountAtIndex(
     }
   }
 
-  if (status !== "refreshed") {
-    return {
-      "auth": buildLaunchAuth(account),
-      accounts,
-    };
-  }
-
-  if (activeAccount.profile.uuid !== account.profile.uuid) {
-    throw new Error("The refreshed account does not match the selected profile");
-  }
-
-  const updatedAccounts = await Configs.updateAccounts(current => {
-    const index = current.findIndex(({ profile }) => profile.uuid === account.profile.uuid);
-
-    if (index === -1) {
+  if (result.status === "refreshed") {
+    if (!result.accounts) {
       return;
     }
 
-    const next = [...current];
-
-    next[index] = account;
-
-    return next;
-  });
-
-  if (!updatedAccounts.some(({ profile }) => profile.uuid === account.profile.uuid)) {
-    return;
+    return { "auth": buildLaunchAuth(result.account), "accounts": result.accounts };
   }
 
-  return { "auth": buildLaunchAuth(account), "accounts": updatedAccounts };
+  return { "auth": buildLaunchAuth(result.account) };
 }
