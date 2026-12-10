@@ -1,5 +1,10 @@
 import { Type } from "typebox";
 
+import type { GlobalStatesType } from "@/types/application/global-states.type.ts";
+
+// Nested Type.Record schemas require external regex variables in the standalone validator.
+const permissions = Type.Unsafe<GlobalStatesType["extensions"]["permissions"]>(Type.Object({}));
+
 export const ExtensionsSchema = Type.Object({
   "list": Type.Array(
     Type.Object({
@@ -9,21 +14,7 @@ export const ExtensionsSchema = Type.Object({
     }),
   ),
 
-  /*
-   * For some reason, this 'Type#Record' produces two external variables: '[ /^.*$/, /^.*$/ ]',
-   * which breaks 'bun generate:validators', so we lighten the checks.
-   *
-   * ```js
-   * Type.Record(
-   *   Type.String(),
-   *   Type.Record(
-   *     Type.String(),
-   *     Type.Boolean(),
-   *   ),
-   * ),
-   * ```
-   */
-  "permissions"               : Type.Any(),
+  permissions,
   "enabled"                   : Type.Boolean(),
   "allowUnrestrictedUntrusted": Type.Boolean(),
   "showAppAfterExtensionsLoad": Type.Boolean(),

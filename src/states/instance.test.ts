@@ -1,139 +1,61 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect } from "bun:test";
 import { toRaw, watch } from "vue";
 
-import { DefaultInstanceSettings } from "@/constants/launcher.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
-import { getDefaultConfig } from "@/lib/configs/scopes/get-default-config.ts";
 import {
   dispatchProcessExit, ProcessHandlers, rehydrateProcesses, toProcessHandle,
 } from "@/lib/processes/core.ts";
 import { SpawnObservers, spawnProcess } from "@/lib/processes/spawn-process.ts";
-import States from "@/states";
 import {
   ActiveRuns, checkpointActivePlaytime, commitPlaytime, declareInstanceStates, flushPlaytime,
   instanceStates, missingRunHandlers, restorePlaytime, startPlaytime,
 } from "@/states/instance.ts";
+import { dto, id, instanceTest, process, token } from "@/states/instance-test-fixture.ts";
 import type { ProcessHandleType } from "@/types/application/server-process.type.ts";
 import type { MinecraftProcessType } from "@/types/launcher/launch/launch-response.type.ts";
 
-const id = "test-instance";
-const token = "game";
-const dto = { token, "meta": { "instanceId": id }, "pid": 1, "kind": "minecraft" };
-const process = toProcessHandle(dto);
-
-type Fixture = {
-  "clock" : (mono: number, wall: number) => void;
-  "quota" : (fail: boolean) => void;
-  "reload": () => void;
-  "ipc"   : (invoke: (cmd: string, arguments_: { "spec": typeof dto }) => unknown) => void;
-  "saved" : Map<string, string>;
-};
-
-function instanceTest(title: string, check: (fixture: Fixture) => Promise<void>): void {
-  test(title, () => withInstance(check));
-}
-
-async function withInstance(check: (fixture: Fixture) => Promise<void>): Promise<void> {
-  const config = await getDefaultConfig();
-  const previous = GlobalInternals.initialInstances;
-  const singleton = instanceStates;
-  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const saved = new Map<string, string>;
-  let rejectWrites = false;
-  const wall = spyOn(Date, "now").mockReturnValue(5000);
-  const mono = spyOn(performance, "now").mockReturnValue(100);
-
-  Object.defineProperty(globalThis, "localStorage", {
-    "configurable": true,
-    "value"       : {
-      get "length"() {
-        return saved.size;
-      },
-      "key"       : (index: number) => [...saved.keys()][index] ?? null,
-      "getItem"   : (key: string) => saved.get(key) ?? null,
-      "removeItem": (key: string) => saved.delete(key),
-      "setItem"   : (key: string, value: string) => {
-        if (rejectWrites) {
-          throw new Error("quota");
-        }
-        saved.set(key, value);
-      },
-    },
-  });
-  GlobalInternals.initialInstances = { [id]: {
-    ...config.minecraft, ...DefaultInstanceSettings,
-    "playTime": 25, "patchVersions": { "net.minecraft": "test" },
-  } };
-  const restore = declareInstanceStates();
-
-  try {
-    await check({
-      saved,
-      "clock": (now, date) => {
-        mono.mockReturnValue(now);
-        wall.mockReturnValue(date);
-      },
-      "quota": fail => {
-        rejectWrites = fail;
-      },
-      "ipc": invoke => Object.defineProperty(globalThis, "window", {
-        "configurable": true, "value": { "__TAURI_INTERNALS__": { invoke } },
-      }),
-      "reload": () => {
-        GlobalInternals.initialInstances = structuredClone(toRaw(instanceStates));
-        ActiveRuns.clear();
-        declareInstanceStates();
-        restorePlaytime();
-      },
-    });
-  } finally {
-    await flushPlaytime(async () => {});
-    ActiveRuns.clear();
-    ProcessHandlers.delete(token);
-    restore();
-    GlobalInternals.initialInstances = previous;
-    mono.mockRestore();
-    wall.mockRestore();
-    const globals = [["localStorage", storage], ["window", windowDescriptor]] as const;
-
-    for (const [key, descriptor] of globals) {
-      if (descriptor) {
-        Object.defineProperty(globalThis, key, descriptor);
-      } else {
-        Reflect.deleteProperty(globalThis, key);
-      }
-    }
-    expect(States.instanceStates).toBe(singleton);
-  }
-}
-
-for (const outcome of ["live", "absent", "exits during list", "buffer overflow"] as const) {
+for (const [outcome, reloadWall, expected] of [
+  ["live", 4000, 1225],
+  ["absent", 6000 + (2 * 86_400_000), 1025],
+  ["exits during setup", 6500, 1625],
+  ["exits during list", 6500, 1725],
+  ["buffer overflow", 6500, 1725],
+] as const) {
   instanceTest(`Recover playtime: ${outcome}`, async ({ clock, reload, ipc, saved }) => {
     startPlaytime(id, process);
     clock(1100, 6000);
     checkpointActivePlaytime();
-    clock(5, 4000);
+    clock(5, reloadWall);
     reload();
     let calls = 0;
+    let listening = false;
 
     ipc(() => {
+      expect(listening).toBe(true);
       calls++;
       if (outcome === "buffer overflow" && calls === 1) {
         for (let index = 0; index < 300; index++) {
           dispatchProcessExit({ "token": String(index), "pid": 2, "code": 0, "signal": null });
         }
       }
-      clock(calls === 1 ? 205 : 305, 4000);
+      clock(calls === 1 ? 205 : 305, reloadWall);
       if (calls === 1 && (outcome === "exits during list" || outcome === "buffer overflow")) {
         dispatchProcessExit({ token, "pid": dto.pid, "code": 0, "signal": null });
       }
 
-      return outcome === "absent" || calls > 1 ? [] : [dto];
+      return outcome === "absent" || outcome === "exits during setup" || calls > 1 ? [] : [dto];
     });
     const attach = (handle: ProcessHandleType): void => {
       startPlaytime(id, handle as MinecraftProcessType, true);
     };
+
+    const ready = Promise.resolve().then(() => {
+      listening = true;
+      if (outcome === "exits during setup") {
+        clock(105, reloadWall);
+        dispatchProcessExit({ token, "pid": dto.pid, "code": 0, "signal": null });
+      }
+    });
 
     await rehydrateProcesses(handle => {
       attach(handle);
@@ -142,7 +64,7 @@ for (const outcome of ["live", "absent", "exits during list", "buffer overflow"]
     }, (handle, { endedAt }) => {
       attach(handle);
       commitPlaytime(id, token, endedAt);
-    }, missingRunHandlers());
+    }, missingRunHandlers(), ready);
     if (outcome === "live") {
       expect(ActiveRuns.has(id)).toBe(true);
       commitPlaytime(id, token, performance.now());
@@ -153,11 +75,64 @@ for (const outcome of ["live", "absent", "exits during list", "buffer overflow"]
     await flushPlaytime(async () => {
       persisted = instanceStates[id].playTime;
     });
-    expect(persisted).toBe(1225);
+    expect(persisted).toBe(expected);
     expect(ActiveRuns.has(id)).toBe(false);
     expect(saved.size).toBe(0);
   });
 }
+
+function recoverMissingRuns(): Promise<Array<ProcessHandleType>> {
+  return rehydrateProcesses(() => ({}), undefined, missingRunHandlers());
+}
+
+instanceTest("Keep observed exits across list retries", async ({ clock, reload, ipc }) => {
+  startPlaytime(id, process);
+  clock(1100, 6000);
+  checkpointActivePlaytime();
+  clock(5, 6500);
+  reload();
+  ipc(() => {
+    clock(205, 6700);
+    dispatchProcessExit({ token, "pid": dto.pid, "code": 0, "signal": null });
+    throw new Error("list failed");
+  });
+
+  await expect(recoverMissingRuns()).rejects.toThrow("list failed");
+  clock(305, 6800);
+  ipc(() => []);
+  await recoverMissingRuns();
+  expect(instanceStates[id].playTime).toBe(1725);
+});
+
+instanceTest("Restore valid checkpoints alongside corrupt ones", async ({ clock, saved, ipc }) => {
+  const prefix = `kaede.playtime:${encodeURIComponent(GlobalInternals.baseDirectory)}:`;
+
+  saved.set(prefix + "active.invalid-json", "");
+  saved.set(prefix + "finished.invalid-json", "{");
+  saved.set(prefix + "active.invalid-fields", JSON.stringify({ token, "lastLaunch": 0 }));
+  saved.set(prefix + "finished.invalid-fields", JSON.stringify({ token, "lastLaunch": 0 }));
+  startPlaytime(id, process);
+  clock(1100, 6000);
+  checkpointActivePlaytime();
+  ActiveRuns.clear();
+  expect(restorePlaytime()).toBe(false);
+  expect([...saved.keys()]).toEqual([prefix + "active." + id]);
+  expect(missingRunHandlers().has(token)).toBe(true);
+  ipc(() => []);
+  await recoverMissingRuns();
+  expect(instanceStates[id].playTime).toBe(1025);
+});
+
+instanceTest("Flush clears corrupt checkpoints after persisting playtime", async ({ saved }) => {
+  startPlaytime(id, process);
+  commitPlaytime(id, token, performance.now());
+  for (const key of saved.keys()) {
+    saved.set(key, "{");
+  }
+  await flushPlaytime(async () => {});
+  expect(saved.size).toBe(0);
+  expect(restorePlaytime()).toBe(false);
+});
 
 function observe(handle: ProcessHandleType, startedAt: number): void {
   startPlaytime(id, handle as MinecraftProcessType, false, startedAt);

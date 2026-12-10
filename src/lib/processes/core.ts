@@ -48,7 +48,7 @@ const maxBufferedExits = 256;
 
 type Recovery = {
   "recent"      : Map<string, BufferedExit>;
-  "tracked"     : ReadonlyMap<string, (endedAt: number) => void>;
+  "tracked"     : ReadonlyMap<string, (endedAt?: number) => void>;
   "trackedExits": Map<string, BufferedExit>;
 };
 const pendingLists = new Set<Recovery>;
@@ -74,52 +74,61 @@ export function dispatchProcessExit(payload: ExitPayload): void {
 export async function rehydrateProcesses(
   attach: (handle: ProcessHandleType) => ProcessHandlersType | undefined,
   onExited?: (handle: ProcessHandleType, exit: BufferedExit) => void,
-  tracked: ReadonlyMap<string, (endedAt: number) => void> = new Map,
+  tracked: ReadonlyMap<string, (endedAt?: number) => void> = new Map,
+  listenersReady?: Promise<unknown>,
 ): Promise<Array<ProcessHandleType>> {
   const recent = new Map<string, BufferedExit>;
   const trackedExits = new Map<string, BufferedExit>;
   const recovery = { recent, tracked, trackedExits };
 
+  let processes: Array<ProcessDtoType>;
+
   pendingLists.add(recovery);
   try {
-    let processes: Array<ProcessDtoType>;
-
+    if (listenersReady) {
+      await listenersReady;
+    }
     do {
       recent.clear();
       processes = await invoke<Array<ProcessDtoType>>("list_processes");
     } while (recent.size > maxBufferedExits);
-
-    const absent = new Map(tracked);
-
-    for (const dto of processes) {
-      absent.delete(dto.token);
+  } catch (error) {
+    for (const [token, exit] of trackedExits) {
+      tracked.get(token)?.(exit.endedAt);
     }
-    for (const [token, finish] of absent) {
-      finish(trackedExits.get(token)?.endedAt ?? performance.now());
-    }
-
-    const running = [];
-
-    for (const dto of processes) {
-      const exit = trackedExits.get(dto.token) ?? recent.get(dto.token);
-
-      if (exit) {
-        if (!exit.handled) {
-          onExited?.(toProcessHandle(dto), exit);
-        }
-      } else {
-        const handle = toProcessHandle(dto);
-        const handlers = attach(handle);
-
-        if (handlers !== undefined) {
-          ProcessHandlers.set(dto.token, handlers);
-        }
-        running.push(handle);
-      }
-    }
-
-    return running;
+    throw error;
   } finally {
     pendingLists.delete(recovery);
   }
+
+  const absent = new Map(tracked);
+
+  for (const dto of processes) {
+    absent.delete(dto.token);
+  }
+  for (const [token, finish] of absent) {
+    finish(trackedExits.get(token)?.endedAt);
+  }
+
+  const running = [];
+
+  for (const dto of processes) {
+    const exit = trackedExits.get(dto.token) ?? recent.get(dto.token);
+
+    if (exit) {
+      if (!exit.handled) {
+        onExited?.(toProcessHandle(dto), exit);
+      }
+    } else {
+      const handle = toProcessHandle(dto);
+      const handlers = attach(handle);
+
+      if (handlers !== undefined) {
+        ProcessHandlers.set(dto.token, handlers);
+      }
+      running.push(handle);
+    }
+  }
+
+  return running;
 }

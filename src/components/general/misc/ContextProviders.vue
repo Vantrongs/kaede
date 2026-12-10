@@ -258,12 +258,11 @@ function attach(handle: ProcessHandleType, endedAt?: number): ProcessHandlersTyp
 }
 
 async function rehydrateLaunchedInstances(): Promise<void> {
-  await Watchers.watchProcesses();
   const tracked = missingRunHandlers();
 
   await rehydrateProcesses(attach, (handle, { payload, endedAt }) => {
     attach(handle, endedAt)?.onExit?.(payload);
-  }, tracked);
+  }, tracked, Watchers.watchProcesses());
   if (tracked.size > 0) {
     await syncExitedPlaytime();
   }

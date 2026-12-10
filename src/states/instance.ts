@@ -31,6 +31,7 @@ type ActiveCheckpoint = {
   "lastLaunch"  : number;
 };
 type FinishedCheckpoint = { "token": string; "playTime": number; "lastLaunch": number };
+type Checkpoints = { "active": ActiveCheckpoint; "finished": FinishedCheckpoint };
 type RestoredRun = { "id": string; "checkpoint": ActiveCheckpoint; "startedAt": number };
 
 export const ActiveRuns = shallowReactive(new Map<string, {
@@ -74,31 +75,29 @@ function applyFinished(id: string, checkpoint: FinishedCheckpoint): void {
   pending.set(id, checkpoint);
 }
 
-function restoreCheckpoint(store: Storage, key: string, id: string, active: boolean): void {
+function readCheckpoint<Kind extends keyof Checkpoints>(
+  store: Storage, key: string, kind: Kind,
+): Checkpoints[Kind] | undefined {
   const value = store.getItem(key);
 
   if (value === null) {
     return;
   }
-  const checkpoint = JSON.parse(value);
+  try {
+    const checkpoint = JSON.parse(value);
+    const fields = kind === "active"
+      ? ["lastLaunch", "savedAt", "carriedMs", "basePlayTime"]
+      : ["lastLaunch", "playTime"];
 
-  if (typeof checkpoint?.token !== "string" || !Number.isFinite(checkpoint.lastLaunch)) {
-    throw new TypeError(`Invalid playtime checkpoint for ${id}`);
-  }
-  if (active) {
-    const { savedAt, carriedMs, basePlayTime } = checkpoint;
-
-    if (![savedAt, carriedMs, basePlayTime].every(value => Number.isFinite(value))) {
-      throw new TypeError(`Invalid active checkpoint for ${id}`);
+    if (typeof checkpoint?.token !== "string" ||
+      !fields.every(field => Number.isFinite(checkpoint[field]))) {
+      throw new TypeError("Invalid checkpoint fields");
     }
-    const elapsed = carriedMs + Math.max(0, Date.now() - savedAt);
 
-    restored.set(checkpoint.token, { id, checkpoint, "startedAt": performance.now() - elapsed });
-  } else {
-    if (!Number.isFinite(checkpoint.playTime)) {
-      throw new TypeError(`Invalid finished checkpoint for ${id}`);
-    }
-    applyFinished(id, checkpoint);
+    return checkpoint;
+  } catch (error) {
+    log.warn(__PRE_BUNDLED_FILENAME__, `Discarding invalid checkpoint ${key}:`, String(error));
+    store.removeItem(key);
   }
 }
 
@@ -107,17 +106,39 @@ export function restorePlaytime(): boolean {
   const activePrefix = prefix("active");
   const finishedPrefix = prefix("finished");
 
+  // Removing a corrupt entry can reorder the remaining Storage keys.
+  const keys: Array<string> = [];
+
   storage(store => {
     for (let index = 0; index < store.length; index++) {
       const key = store.key(index);
 
-      if (key?.startsWith(activePrefix)) {
-        storage(store => restoreCheckpoint(store, key, key.slice(activePrefix.length), true));
-      } else if (key?.startsWith(finishedPrefix)) {
-        storage(store => restoreCheckpoint(store, key, key.slice(finishedPrefix.length), false));
+      if (key?.startsWith(activePrefix) || key?.startsWith(finishedPrefix)) {
+        keys.push(key);
       }
     }
   });
+  for (const key of keys) {
+    if (key.startsWith(activePrefix)) {
+      const checkpoint = storage(store => readCheckpoint(store, key, "active"));
+
+      if (checkpoint) {
+        const elapsed = checkpoint.carriedMs + Math.max(0, Date.now() - checkpoint.savedAt);
+
+        restored.set(checkpoint.token, {
+          "id"       : key.slice(activePrefix.length),
+          checkpoint,
+          "startedAt": performance.now() - elapsed,
+        });
+      }
+    } else {
+      const checkpoint = storage(store => readCheckpoint(store, key, "finished"));
+
+      if (checkpoint) {
+        applyFinished(key.slice(finishedPrefix.length), checkpoint);
+      }
+    }
+  }
   for (const checkpoint of pending.values()) {
     restored.delete(checkpoint.token);
   }
@@ -175,17 +196,19 @@ function finish(id: string, checkpoint: FinishedCheckpoint): void {
   storage(store => store.setItem(prefix("finished") + id, JSON.stringify(checkpoint)));
 }
 
-export function missingRunHandlers(): Map<string, (endedAt: number) => void> {
-  const handlers = new Map<string, (endedAt: number) => void>;
+export function missingRunHandlers(): Map<string, (endedAt?: number) => void> {
+  const handlers = new Map<string, (endedAt?: number) => void>;
 
   for (const [token, { id, checkpoint, startedAt }] of restored) {
     handlers.set(token, endedAt => {
       if (!restored.delete(token)) {
         return;
       }
+      const elapsed = endedAt === undefined ? checkpoint.carriedMs : endedAt - startedAt;
+
       finish(id, {
         token,
-        "playTime"  : checkpoint.basePlayTime + Math.max(0, Math.floor(endedAt - startedAt)),
+        "playTime"  : checkpoint.basePlayTime + Math.max(0, Math.floor(elapsed)),
         "lastLaunch": checkpoint.lastLaunch,
       });
     });
@@ -224,9 +247,8 @@ export async function flushPlaytime(write: () => Promise<void>): Promise<void> {
     const cleaned = storage(store => {
       for (const kind of ["active", "finished"] as const) {
         const key = prefix(kind) + id;
-        const value = store.getItem(key);
 
-        if (value && JSON.parse(value).token === saved.token) {
+        if (readCheckpoint(store, key, kind)?.token === saved.token) {
           store.removeItem(key);
         }
       }

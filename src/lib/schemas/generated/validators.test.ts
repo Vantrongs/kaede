@@ -87,6 +87,21 @@ for (const [input, output] of testData) {
 const config = await getDefaultConfig();
 const patch = { "name": "Custom", "uid": "custom", "version": "1", "formatVersion": 1 };
 
+for (const [permissions, valid] of [
+  [{}, true],
+  [{ "ext": { "internet::*": true } }, true],
+  [null, false],
+  [[], false],
+  ["bad", false],
+  [123, false],
+] as const) {
+  test(`Validate extension permissions: ${JSON.stringify(permissions)}`, () => {
+    const extensions = { ...config.extensions, permissions };
+
+    expect(CheckConfig({ ...config, extensions })).toBe(valid);
+  });
+}
+
 test("Validate config, extension, instance and patch metadata", () => {
   const extension = {
     "name"      : "Test",
