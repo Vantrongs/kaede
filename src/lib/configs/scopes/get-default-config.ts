@@ -1,5 +1,6 @@
 import { DefaultLocale } from "@/constants/application.ts";
 import { DefaultInstanceIcon } from "@/constants/launcher.ts";
+import { normalizeConfigPermissions } from "@/lib/configs/scopes/normalize-config-permissions.ts";
 import Hooks from "@/lib/hooks";
 import type { ConfigType } from "@/types/configs/config.type.ts";
 
@@ -12,7 +13,7 @@ export async function getDefaultConfig(): Promise<ConfigType> {
     });
 
   if (hooksResult !== "continue" && hooksResult !== undefined) {
-    return hooksResult;
+    return normalizeConfigPermissions(hooksResult);
   }
 
   return {

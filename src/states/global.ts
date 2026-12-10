@@ -25,6 +25,7 @@ import {
 } from "@/constants/application.ts";
 import { Routes, SidebarRouteGroupItems } from "@/constants/routes.ts";
 import { GlobalInternals } from "@/extendable/global-internals.ts";
+import { normalizeGrantStore } from "@/lib/permissions/grant-store.ts";
 import Router from "@/lib/router";
 import type { GlobalStatesType } from "@/types/application/global-states.type.ts";
 import type { ConfigType } from "@/types/configs/config.type.ts";
@@ -45,6 +46,8 @@ export function declareGlobalStates(): void {
    * we should copy the original config object to avoid its changes
    */
   const configFile: ConfigType = structuredClone(GlobalInternals.initialConfig);
+
+  configFile.extensions.permissions = normalizeGrantStore(configFile.extensions.permissions);
   const customSettings = DefaultGlobalStatesPagesStates["add-instance"].customSettings;
 
   globalStates = reactive<GlobalStatesType>({

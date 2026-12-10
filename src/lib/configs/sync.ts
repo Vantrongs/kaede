@@ -23,6 +23,7 @@ import { GlobalInternals } from "@/extendable/global-internals.ts";
 import Errors from "@/lib/errors";
 import FileManager from "@/lib/file-manager";
 import { log } from "@/lib/logging/log.ts";
+import { normalizeGrantStore, readRawPermissions } from "@/lib/permissions/grant-store.ts";
 import { globalStates } from "@/states/global.ts";
 import type { ConfigType } from "@/types/configs/config.type.ts";
 
@@ -48,13 +49,16 @@ export async function sync(): Promise<void> {
 
   const currentConfigStates: ConfigType = {
     "development": globalStates.development,
-    "extensions" : globalStates.extensions,
-    "ui"         : globalStates.ui,
-    "selected"   : globalStates.selected,
-    "locale"     : globalStates.locale,
-    "minecraft"  : globalStates.minecraft,
-    "java"       : globalStates.java,
-    "logs"       : {
+    "extensions" : {
+      ...globalStates.extensions,
+      "permissions": normalizeGrantStore(readRawPermissions(globalStates.extensions)),
+    },
+    "ui"       : globalStates.ui,
+    "selected" : globalStates.selected,
+    "locale"   : globalStates.locale,
+    "minecraft": globalStates.minecraft,
+    "java"     : globalStates.java,
+    "logs"     : {
       ...globalStates.logs,
       // Make 'logs.show' always false so that the user won't see log viewer on app launch
       "show": false,

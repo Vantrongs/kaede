@@ -18,6 +18,7 @@
 import "ses";
 
 import type { ExtensionUI } from "@/lib/extensions/sandbox/ui-root.ts";
+import { writeGrant } from "@/lib/permissions/grant-store.ts";
 import { handlePermission } from "@/lib/permissions/handle-permission.ts";
 import { parsePermission } from "@/lib/permissions/parse-permission.ts";
 import { artifactGrantKey } from "@/lib/permissions/request-permissions.ts";
@@ -47,12 +48,11 @@ export function grantStaticPermissions({
 
 export function recordStaticGrants(artifactSha256: string, permissions: string[]): void {
   const key = artifactGrantKey(artifactSha256);
-  const current = globalStates.extensions.permissions;
 
   if (!permissions.every(raw => parsePermission(raw))) {
     throw new TypeError("Invalid static permission");
   }
   for (const raw of permissions) {
-    (current[key] ??= {})[raw] = true;
+    writeGrant(globalStates.extensions, key, raw, true);
   }
 }

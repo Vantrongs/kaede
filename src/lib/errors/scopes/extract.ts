@@ -18,16 +18,16 @@ export function extract(error: unknown): NativeErrorType {
     return safeError;
   }
 
-  if ("name" in error && typeof error.name === "string") {
-    safeError.name = error.name;
-  }
+  for (const key of ["name", "message", "stack"] as const) {
+    try {
+      const value: unknown = Reflect.get(error, key);
 
-  if ("message" in error && typeof error.message === "string") {
-    safeError.message = error.message;
-  }
-
-  if ("stack" in error && typeof error.stack === "string") {
-    safeError.stack = error.stack;
+      if (typeof value === "string") {
+        safeError[key] = value;
+      }
+    } catch {
+      // Keep the default for an unreadable field and collect the remaining fields.
+    }
   }
 
   return safeError;

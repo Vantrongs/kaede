@@ -16,9 +16,13 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { expect, mock, test } from "bun:test";
+import * as fs from "@tauri-apps/plugin-fs";
+import { expect, mock, spyOn, test } from "bun:test";
 
+import { declareTestGlobalStates } from "@/__mocks__/declare-global-states.ts";
+import { GlobalInternals } from "@/extendable/global-internals.ts";
 import { getDefaultConfig } from "@/lib/configs/scopes/get-default-config.ts";
+import { readGrant, readRawPermissions, writeGrant } from "@/lib/permissions/grant-store.ts";
 import type { ConfigType } from "@/types/configs/config.type.ts";
 
 const defaultConfig: ConfigType = await getDefaultConfig();
@@ -35,11 +39,6 @@ let currentFetchedConfig: unknown;
  * registry, so these mocks leak into test files that run later. Tests that import
  * concrete scope files instead of the '@/lib/...' barrels stay unaffected.
  */
-mock.module("@/lib/hooks", () => ({
-  "default": {
-    "catchAsyncResponseHooks": async (): Promise<string> => "continue",
-  },
-}));
 mock.module("@/lib/file-manager", () => ({
   "default": {
     "handleJsonFile"  : async (): Promise<unknown> => currentFetchedConfig,
@@ -152,11 +151,10 @@ const testData: Array<{
   },
 ];
 
+const { getMain } = await import("./get-main.ts");
+
 for (const { label, "arguments": testArguments, output } of testData) {
   const testName = `Get Config File: ${label}`;
-
-  // Imported dynamically so that the 'mock.module' calls above are registered first
-  const { getMain } = await import("./get-main.ts");
 
   test(testName, async () => {
     currentFetchedConfig = testArguments.fetchedConfig;
@@ -169,3 +167,87 @@ for (const { label, "arguments": testArguments, output } of testData) {
     );
   });
 }
+
+for (const [hook, load] of [
+  ["onConfigFileGet", getMain], ["onDefaultConfigGet", getDefaultConfig],
+] as const) {
+  test(`normalizes frozen ${hook} results without changing the hook's config`, async () => {
+    const { GlobalObject } = await import("@/extendable/global-object.ts");
+    const permissions = Object.freeze({ "plugin": { "__v_skip": true, "time::date": false } });
+    const extensions = Object.freeze({ ...defaultConfig.extensions, permissions });
+    const config = Object.freeze({ ...defaultConfig, extensions });
+    const hooks = GlobalObject.hooks[hook].before;
+
+    hooks.push(async () => ({ "status": "stop", "response": config }));
+    try {
+      const loaded = await load();
+
+      expect(loaded.extensions.permissions).toStrictEqual({ "plugin": { "time::date": false } });
+      expect(config.extensions.permissions.plugin.__v_skip).toBe(true);
+    } finally {
+      hooks.pop();
+    }
+  });
+}
+
+test("artifact and legacy grants round-trip through global state and config sync", async () => {
+  const { sync } = await import("./sync.ts");
+  const first = `artifact/${"a".repeat(64)}`;
+  const second = `artifact/${"b".repeat(64)}`;
+  const permissions = JSON.parse(`{
+    "${first}": {
+      "__v_isRef": true, "time::date": true, "log::read": {"__v_isRef": true, "value": true}
+    },
+    "${second}": {"__v_skip": true, "log::read": true, "time::date": false, "__proto__": true},
+    "hasOwnProperty": {"time::date": false},
+    "__v_raw": {"log::read": true},
+    "__proto__": {"time::date": true},
+    "empty": {"__v_isRef": true, "value": {}}
+  }`);
+  const config = { ...defaultConfig, "extensions": { ...defaultConfig.extensions, permissions } };
+  const expected = {
+    [first]         : { "time::date": true },
+    [second]        : { "log::read": true, "time::date": false },
+    "hasOwnProperty": { "time::date": false },
+  };
+  const loaded = await getMain({
+    "parsedFile": { "status": "loaded", "data": structuredClone(config) },
+  });
+
+  expect(loaded.extensions.permissions).toStrictEqual(expected);
+  const { extensions } = await declareTestGlobalStates(config);
+
+  expect(readRawPermissions(extensions)).toStrictEqual(expected);
+  expect(readGrant(extensions, first, "log::read")).toBeUndefined();
+
+  const previous = GlobalInternals.initialConfig;
+  const write = spyOn(fs, "writeTextFile").mockResolvedValue();
+
+  GlobalInternals.initialConfig = loaded;
+  try {
+    writeGrant(extensions, first, "log::read", false);
+    writeGrant(extensions, "hasOwnProperty", "log::read", true);
+    // An extension can still insert a ref-shaped value after state initialization.
+    const bucket: Record<string, unknown> = extensions.permissions[first];
+
+    bucket["ui::basic"] = { "__v_isRef": true, "value": true };
+    await sync();
+    expect(write).toHaveBeenCalledTimes(1);
+    const saved = JSON.parse(write.mock.calls[0][1]);
+
+    expect(saved.extensions.permissions).toStrictEqual({
+      [first]         : { "time::date": true, "log::read": false },
+      [second]        : expected[second],
+      "hasOwnProperty": { "time::date": false, "log::read": true },
+    });
+    const reloaded = await getMain({ "parsedFile": { "status": "loaded", "data": saved } });
+
+    expect(reloaded.extensions.permissions).toStrictEqual(saved.extensions.permissions);
+    bucket["ui::basic"] = { "__v_isRef": true, "value": false };
+    await sync();
+    expect(write).toHaveBeenCalledTimes(1);
+  } finally {
+    write.mockRestore();
+    GlobalInternals.initialConfig = previous;
+  }
+});

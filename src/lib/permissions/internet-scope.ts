@@ -5,6 +5,9 @@ export function guardRequestUrl(input: unknown, scopeUrl: URL): string {
 
   const requestUrl = new URL(input);
 
+  if (requestUrl.username || requestUrl.password) {
+    throw new Error("Request URLs must not contain credentials");
+  }
   if ((scopeUrl.protocol !== "http:" && scopeUrl.protocol !== "https:") ||
     requestUrl.protocol !== scopeUrl.protocol) {
     throw new Error("Requests require an HTTP(S) scope");

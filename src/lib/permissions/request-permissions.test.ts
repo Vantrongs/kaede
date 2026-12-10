@@ -1,14 +1,180 @@
-import { expect, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
+import { nextTick, reactive, toRaw, watch } from "vue";
 
+import { declareTestGlobalStates } from "@/__mocks__/declare-global-states.ts";
+
+import { grantStaticPermissions } from "./grant-static-permissions.ts";
+import { type GrantSettings, normalizeGrantStore, readGrant, writeGrant } from "./grant-store.ts";
 import { PermissionService } from "./request-permissions.ts";
 
 const firstHash = "a".repeat(64);
 const secondHash = "b".repeat(64);
+const key = `artifact/${firstHash}`;
+
+for (const corrupt of [null, [], "bad"]) {
+  test(`saves prompt answers with corrupt permissions (${JSON.stringify(corrupt)})`, async () => {
+    const other = { "other": { "log::read": true } };
+
+    for (const permissions of [corrupt, { ...other, [key]: corrupt }]) {
+      const settings = { permissions };
+      const service = new PermissionService(settings);
+      const request = service.request(["log::read"], "plugin", firstHash);
+
+      await Promise.resolve();
+      expect(service.answer(service.prompt.value!.id, false)).toBe(true);
+      expect(await request).toEqual([false]);
+      expect(JSON.stringify(settings.permissions)).toBe(JSON.stringify({
+        ...(permissions === corrupt ? {} : other),
+        [key]: { "log::read": false },
+      }));
+    }
+  });
+
+  test(`repairs corrupt permissions for static grants (${JSON.stringify(corrupt)})`, async () => {
+    const { extensions }: { "extensions": GrantSettings } = await declareTestGlobalStates();
+
+    for (const permissions of [corrupt, { [key]: corrupt }]) {
+      extensions.permissions = permissions;
+      const needsHarden = typeof harden === "undefined";
+
+      try {
+        if (needsHarden) {
+          Object.assign(globalThis, { "harden": Object.freeze });
+        }
+        grantStaticPermissions({
+          "id": "plugin", "artifactSha256": firstHash, "permissions": ["time::date"],
+        });
+        expect(JSON.stringify(extensions.permissions)).toBe(JSON.stringify({
+          [key]: { "time::date": true },
+        }));
+      } finally {
+        if (needsHarden) {
+          Reflect.deleteProperty(globalThis, "harden");
+        }
+      }
+    }
+  });
+}
+
+test("inherited artifact buckets and permission decisions never authorize a request", async () => {
+  const inherited = { "time::date": true };
+
+  for (const store of [Object.create({ [key]: inherited }), { [key]: Object.create(inherited) }]) {
+    const service = new PermissionService({ "permissions": store });
+    const request = service.request(["time::date"], "plugin", firstHash);
+
+    await Promise.resolve();
+    expect(service.prompt.value?.permission).toBe("time::date");
+    expect(service.answer(service.prompt.value!.id, false)).toBe(true);
+    expect(await request).toEqual([false]);
+    expect(inherited["time::date"]).toBe(true);
+  }
+});
+
+test("the first prompt answer repairs sibling grants and fires the deep watcher", async () => {
+  const sibling = `artifact/${secondHash}`;
+  const settings = reactive({
+    "permissions": {
+      [key]    : { "log::read": { "__v_isRef": true, "value": true } },
+      [sibling]: { "__v_isRef": true, "time::date": true, "log::read": false },
+      "other"  : { "__v_skip": true, "log::read": true },
+    },
+  });
+  const saved = mock();
+  const stop = watch(() => settings, saved, { "deep": true });
+
+  try {
+    expect(readGrant(settings, key, "log::read")).toBeUndefined();
+    const service = new PermissionService(settings);
+    const request = service.request(["log::read"], "plugin", firstHash);
+
+    await Promise.resolve();
+    expect(service.answer(service.prompt.value!.id, false)).toBe(true);
+    expect(await request).toEqual([false]);
+    await nextTick();
+    const serialized = JSON.stringify(settings);
+
+    expect(JSON.parse(serialized)).toStrictEqual({
+      "permissions": {
+        [key]    : { "log::read": false },
+        [sibling]: { "time::date": true, "log::read": false },
+        "other"  : { "log::read": true },
+      },
+    });
+    expect(saved).toHaveBeenCalledTimes(1);
+  } finally {
+    stop();
+  }
+});
+
+test("grant reads ignore a raw marker on settings and accessors inside the store", () => {
+  const settings = {
+    "__v_raw"    : { "permissions": { [key]: { "log::read": true } } },
+    "permissions": {},
+  };
+
+  expect(readGrant(settings, key, "log::read")).toBeUndefined();
+  const accessor = {
+    get "log::read"(): boolean {
+      throw new Error("grant getter invoked");
+    },
+    "time::date": false,
+  };
+  const store = { [key]: accessor };
+
+  expect(readGrant({ "permissions": store }, key, "log::read")).toBeUndefined();
+  expect(normalizeGrantStore(store)).toStrictEqual({ [key]: { "time::date": false } });
+});
+
+test("reserved keys cannot read or write grants", () => {
+  for (const reserved of ["__proto__", "__v_future", "__isVue"]) {
+    const settings = {
+      "permissions": { [reserved]: { "log::read": true }, [key]: { [reserved]: true } },
+    };
+
+    expect(readGrant(settings, reserved, "log::read")).toBeUndefined();
+    expect(readGrant(settings, key, reserved)).toBeUndefined();
+    expect(() => writeGrant(settings, reserved, "log::read", true)).toThrow(TypeError);
+    expect(() => writeGrant(settings, key, reserved, true)).toThrow(TypeError);
+  }
+});
+
+for (const level of ["store", "bucket"]) {
+  test.each([
+    { "__v_isRef": true, "__v_isReadonly": true, "value": {} },
+    { "__v_skip": true },
+    { "__v_isReadonly": true },
+    { "__v_isReactive": true },
+    { "__v_raw": { [key]: { "log::read": true }, "log::read": true } },
+  ])(`repairs a marked ${level} and persists sibling grants (%j)`, async marker => {
+    const sibling = { "valid-perm": true };
+    const permissions: Record<string, unknown> = level === "store"
+      ? { ...marker, [key]: sibling, "junk": 7 }
+      : { [key]: { ...marker, ...sibling, "junk": 7 } };
+    const settings = reactive({ permissions });
+    const saved = mock();
+    const stop = watch(() => settings, saved, { "deep": true });
+
+    try {
+      expect(readGrant(settings, key, "log::read")).toBeUndefined();
+      writeGrant(settings, key, "log::read", false);
+      await nextTick();
+      const store = toRaw(settings).permissions;
+
+      expect(store[key]).toEqual({ ...sibling, "log::read": false });
+      expect(Object.keys(store).some(name => name.startsWith("__v_"))).toBe(false);
+      expect(store).not.toHaveProperty("junk");
+      expect(saved).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+}
 
 test("queued batches keep their inputs, cooldowns and grant identities", async () => {
   let now = 0;
   const store: Record<string, Record<string, boolean>> = { "plugin": { "log::read": true } };
-  const service = new PermissionService(store, () => now);
+  const service = new PermissionService({ "permissions": store }, () => now);
   const first = service.request(["log::read", "time::date"], "plugin", firstHash);
   const queued = ["log::read"];
   const second = service.request(queued, "plugin", secondHash);
@@ -46,7 +212,7 @@ test("queued batches keep their inputs, cooldowns and grant identities", async (
 
 test("disposal rejects active and queued requests without saving grants", async () => {
   const store = {};
-  const service = new PermissionService(store);
+  const service = new PermissionService({ "permissions": store });
   const results = Promise.allSettled([firstHash, secondHash].map(hash => (
     service.request(["time::date"], "plugin", hash)
   )));
@@ -64,7 +230,7 @@ test("disposal rejects active and queued requests without saving grants", async 
 
 test("invalid batches reject before any prompt or write", async () => {
   const store = {};
-  const service = new PermissionService(store);
+  const service = new PermissionService({ "permissions": store });
 
   for (const invalid of ["internet::http-get::tauri://localhost", "log::write::extra"]) {
     await expect(service.request(["time::date", invalid], "plugin", firstHash)).rejects.toThrow();
@@ -75,7 +241,7 @@ test("invalid batches reject before any prompt or write", async () => {
 
 test("JS callers must supply an artifact digest", async () => {
   const store = {};
-  const service = new PermissionService(store);
+  const service = new PermissionService({ "permissions": store });
 
   // @ts-expect-error Simulate a caller still using the old two-argument API.
   await expect(service.request(["log::read"], "plugin")).rejects.toThrow("SHA-256");
@@ -84,7 +250,7 @@ test("JS callers must supply an artifact digest", async () => {
 });
 
 test("closing one sandbox withdraws its prompt and leaves other sandboxes queued", async () => {
-  const service = new PermissionService({});
+  const service = new PermissionService({ "permissions": {} });
   const controller = new AbortController;
   const first = service.request(["log::read"], "first", firstHash, controller.signal);
   const next = service.request(["ui::basic"], "second", secondHash);

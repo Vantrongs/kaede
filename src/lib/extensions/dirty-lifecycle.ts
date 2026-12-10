@@ -102,20 +102,34 @@ async function applyEnabled(
   ));
 
   if (!enabled) {
-    const wasActive = active.has(artifactSha256);
-
     if (setting) {
       setting.enabled = false;
     }
-    if (existing && wasActive) {
+    if (existing && active.has(artifactSha256)) {
       const sandbox = sandboxes.get(artifactSha256);
 
       if (sandbox) {
         await sandbox.stop(existing.api, !!owner && owner === session);
-      } else {
+
+        return;
+      }
+      try {
         await existing.api.disable();
+      } catch (error) {
+        log.error(__PRE_BUNDLED_FILENAME__, `Failed to disable '${id}':`, Errors.prettify(error));
+
+        return;
+      } finally {
         active.delete(artifactSha256);
-        if (setting && owner === session) await existing.api.afterDisable();
+      }
+      if (setting && owner === session) {
+        try {
+          await existing.api.afterDisable();
+        } catch (error) {
+          log.error(
+            __PRE_BUNDLED_FILENAME__, `afterDisable failed for '${id}':`, Errors.prettify(error),
+          );
+        }
       }
     }
 
@@ -239,7 +253,7 @@ export async function setExtensionEnabled(
       );
     }
   };
-  const operation = (previous ?? Promise.resolve()).then(run);
+  const operation = (previous ?? Promise.resolve()).then(run, run);
 
   pending.set(key, operation);
   try {

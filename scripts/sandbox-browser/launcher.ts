@@ -19,7 +19,7 @@ GlobalInternals.initialConfig = await getDefaultConfig();
 declareGlobalStates();
 globalStates.extensions.enabled = true;
 let now = 0;
-const service = new PermissionService(globalStates.extensions.permissions, () => now);
+const service = new PermissionService(globalStates.extensions, () => now);
 
 permissionSession.value = service;
 

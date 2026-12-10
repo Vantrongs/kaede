@@ -12,6 +12,14 @@ test("scope requires HTTP(S), the same origin, and a complete path segment", () 
   expect(() => guardRequestUrl("file:///scope", new URL("tauri://localhost/scope"))).toThrow();
 });
 
+test.each([
+  "https://user@example.com/api",
+  "https://user:pass@example.com/api",
+  "https://:pass@example.com/api/data",
+])("rejects request credentials in %s", url => {
+  expect(() => guardRequestUrl(url, new URL("https://example.com/api"))).toThrow();
+});
+
 test("transport receives the absolute URL that passed the scope check", async () => {
   const scope = new URL("https://example.com/scope");
   let received: string | undefined;

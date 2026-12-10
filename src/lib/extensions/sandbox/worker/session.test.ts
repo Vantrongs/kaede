@@ -38,7 +38,7 @@ test("disposal rejects a dedicated compartment’s pending lifecycle hook", asyn
 });
 
 test("a real permission prompt can outlive the lifecycle watchdog", async () => {
-  const service = new PermissionService({});
+  const service = new PermissionService({ "permissions": {} });
   const hash = "a".repeat(64);
   const worker = new Worker(new URL("runtime.ts", import.meta.url).href);
   const session = new WorkerSession(worker, async (request, signal) => {
