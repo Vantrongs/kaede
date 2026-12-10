@@ -4,6 +4,15 @@ import type { Entry } from "./storage.ts";
 
 export class NetworkError extends Error {}
 
+export function abortReason(signal: AbortSignal): unknown {
+  // Older WebViews expose the aborted flag without a reason.
+  return "reason" in signal ? signal.reason : new DOMException("Request aborted", "AbortError");
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
 type Reply = {
   "requestTime" : number;
   "responseTime": number;
@@ -11,12 +20,14 @@ type Reply = {
   "bytes"?      : Uint8Array<ArrayBuffer>;
 };
 
-export async function requestDocument(url: string, headers?: Headers): Promise<Reply> {
+export async function requestDocument(url: string, headers?: Headers, signal?: AbortSignal):
+Promise<Reply> {
+  throwIfAborted(signal);
   const requestTime = Date.now();
   let response: Response;
 
   try {
-    response = await fetch(url, headers ? { headers } : undefined);
+    response = await fetch(url, { headers, signal });
     const responseTime = Date.now();
 
     if (response.status === 304) return { response, requestTime, responseTime };
@@ -26,6 +37,10 @@ export async function requestDocument(url: string, headers?: Headers): Promise<R
       return { response, bytes, requestTime, responseTime };
     }
   } catch (error) {
+    throwIfAborted(signal);
+    if (error && typeof error === "object" && "name" in error && error.name === "AbortError") {
+      throw error;
+    }
     throw new NetworkError(String(error), { "cause": error });
   }
   await response.body?.cancel();

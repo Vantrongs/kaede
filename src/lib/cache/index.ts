@@ -2,7 +2,7 @@ import { exists, remove } from "@tauri-apps/plugin-fs";
 
 import { join } from "@/lib/file-manager/path.ts";
 
-import { freshness, NetworkError, requestDocument } from "./http.ts";
+import { abortReason, freshness, NetworkError, requestDocument, throwIfAborted } from "./http.ts";
 import {
   CacheIndex,
   type Digest,
@@ -27,16 +27,21 @@ type RequestOptions = {
   "fallbackPath"?       : string;
   "ttl"?                : number;
   "validate"?           : (value: unknown) => boolean;
+  "signal"?             : AbortSignal;
   "onFetch"?            : () => void;
 };
 
 type Document = { "data": unknown; "bytes": Uint8Array<ArrayBuffer>; "hash": Digest };
 const indexes = (new Map<string, CacheIndex>);
-const pending = (new Map<string, {
-  "key"     : string;
-  "validate": RequestOptions["validate"];
-  "result"  : Promise<Document>;
-}>);
+
+type Pending = {
+  "waiters"   : number;
+  "controller": AbortController;
+  "key"       : string;
+  "validate"  : RequestOptions["validate"];
+  "result"    : Promise<Document>;
+};
+const pending = (new Map<string, Pending>);
 const defaultTtl = 7 * 24 * 60 * 60 * 1000;
 
 async function decode(bytes: Uint8Array<ArrayBuffer>, options: RequestOptions, expected?: Digest):
@@ -62,22 +67,26 @@ Promise<Document> {
   return { data, bytes, "hash": { kind, sum } };
 }
 
-async function retrieve(options: RequestOptions, root: string): Promise<Document> {
+async function retrieve(options: RequestOptions, root: string, signal: AbortSignal):
+Promise<Document> {
+  throwIfAborted(signal);
   const { relativePath, expectedHash, url } = options;
-  const parts = relativePath.split("/");
+
+  await rejectSymlink(root);
+  const index = indexes.get(root) ?? new CacheIndex(root);
+
+  indexes.set(root, index);
+  const stored = await index.get(relativePath);
+  const diskPath = stored ? stored.diskPath ?? relativePath.toLowerCase() : relativePath;
+  const parts = diskPath.split("/");
   const filename = parts.pop()!;
   let directory = root;
 
-  await rejectSymlink(directory);
   for (const part of parts) {
     directory = join(directory, part);
     await rejectSymlink(directory);
   }
   const path = join(directory, filename);
-  const index = indexes.get(root) ?? new CacheIndex(root);
-
-  indexes.set(root, index);
-  const stored = await index.get(relativePath);
   const entry = stored?.url === url ? stored : undefined;
   const expected = expectedHash ?? entry?.hash;
   const read = async (source: string): Promise<Document | undefined> => {
@@ -107,18 +116,20 @@ async function retrieve(options: RequestOptions, root: string): Promise<Document
     if (entry.etag) headers.set("If-None-Match", entry.etag);
     if (entry.lastModified) headers.set("If-Modified-Since", entry.lastModified);
   }
+  throwIfAborted(signal);
   options.onFetch?.();
   let reply: Awaited<ReturnType<typeof requestDocument>>;
   let local: Document | undefined;
 
   try {
-    reply = await requestDocument(url, headers);
+    reply = await requestDocument(url, headers, signal);
     if (reply.response.status === 304 && compatible && (headers.has("If-None-Match")
       || headers.has("If-Modified-Since"))) {
       local = await read(path);
-      if (!local) reply = await requestDocument(url);
+      if (!local) reply = await requestDocument(url, undefined, signal);
     }
   } catch (error) {
+    throwIfAborted(signal);
     if (!(error instanceof NetworkError)) throw error;
     if (expectedHash || entry || (!stored && options.allowUnindexedPatch)) {
       const stale = await read(path);
@@ -140,6 +151,7 @@ async function retrieve(options: RequestOptions, root: string): Promise<Document
   const previous = local ? entry : undefined;
   const policy = freshness(reply, fallback, previous);
 
+  throwIfAborted(signal);
   if (policy) {
     if (!local) await publish(directory, filename, document.bytes);
     const updated: Entry = {
@@ -152,17 +164,36 @@ async function retrieve(options: RequestOptions, root: string): Promise<Document
         response.headers.get("last-modified") ?? previous?.lastModified),
     };
 
-    await index.update(relativePath, updated);
+    await index.update(diskPath, updated);
   } else {
     if (await exists(path)) await remove(path);
-    await index.update(relativePath);
+    await index.update(diskPath);
   }
 
   return document;
 }
 
+function waitFor(request: Pending, signal?: AbortSignal): Promise<Document> {
+  request.waiters++;
+  if (!signal) return request.result;
+
+  return new Promise<Document>((resolve, reject) => {
+    const abort = (): void => {
+      const reason = abortReason(signal);
+
+      reject(reason);
+      if (--request.waiters === 0) request.controller.abort(reason);
+    };
+
+    signal.addEventListener("abort", abort, { "once": true });
+    request.result.finally(() => signal.removeEventListener("abort", abort)).then(resolve, reject);
+  });
+}
+
 export async function cachedMetadata(options: RequestOptions): Promise<Document> {
-  const { relativePath, expectedHash, expectedSize } = options;
+  const { relativePath, expectedHash, expectedSize, signal } = options;
+
+  throwIfAborted(signal);
 
   if (!validPath(relativePath) || (expectedHash !== undefined && !validDigest(expectedHash))
     || (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize < 0))) {
@@ -172,7 +203,8 @@ export async function cachedMetadata(options: RequestOptions): Promise<Document>
   const destination = join(root, relativePath).toLowerCase();
   const key = JSON.stringify([
     root,
-    relativePath,
+    // Offline reads of unindexed files depend on the exact spelling on disk.
+    options.allowUnindexedPatch || expectedHash ? relativePath : relativePath.toLowerCase(),
     options.url,
     expectedHash?.kind,
     expectedHash?.sum,
@@ -183,20 +215,22 @@ export async function cachedMetadata(options: RequestOptions): Promise<Document>
   ]);
   const previous = pending.get(destination);
 
-  if (previous?.key === key && previous.validate === options.validate) {
-    const shared = await previous.result;
+  if (previous?.key === key && previous.validate === options.validate
+    && !previous.controller.signal.aborted) {
+    const shared = await waitFor(previous, signal);
     const bytes = new Uint8Array(shared.bytes);
     const data = JSON.parse((new TextDecoder).decode(bytes));
 
     return { bytes, data, "hash": { ...shared.hash } };
   }
-  const start = (): Promise<Document> => retrieve(options, root);
-  const result = previous ? previous.result.then(start, start) : start();
-
-  pending.set(destination, { key, "validate": options.validate, result });
-  try {
-    return await result;
-  } finally {
+  const controller = new AbortController;
+  const start = (): Promise<Document> => retrieve(options, root, controller.signal);
+  const result = (previous ? previous.result.then(start, start) : start()).finally(() => {
     if (pending.get(destination)?.result === result) pending.delete(destination);
-  }
+  });
+  const request = { key, "validate": options.validate, result, controller, "waiters": 0 };
+
+  pending.set(destination, request);
+
+  return waitFor(request, signal);
 }

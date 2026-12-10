@@ -79,6 +79,7 @@ export async function downloadAssets({
   }
   const path = FileManager.join(directories.assetIndexes, metaFilename);
   const index = await readLaunchMetadata("AssetIndex", necessaries, {
+    signal,
     "relativePath": "asset-indexes/" + metaFilename,
     "url"         : assetIndex.url,
     "expectedHash": { "kind": "sha1", "sum": assetIndex.sha1 },
