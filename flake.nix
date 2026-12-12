@@ -49,6 +49,13 @@
           buildInputs = webDependencies;
 
           shellHook = ''
+            if [[ ! -v NODE_COMPILE_CACHE && ! -v NODE_DISABLE_COMPILE_CACHE ]]; then
+              if [[ -n "''${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" && -x "$XDG_RUNTIME_DIR" ]]; then
+                export NODE_COMPILE_CACHE="$XDG_RUNTIME_DIR/kaede-node-compile-cache"
+              else
+                export NODE_DISABLE_COMPILE_CACHE=1
+              fi
+            fi
             echo "🐢 Say hi to kaede nix devShell"
           '';
         };
